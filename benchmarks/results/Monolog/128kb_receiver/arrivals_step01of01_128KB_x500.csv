@@ -1,0 +1,6 @@
+checkpoint,ms_since_session_start,ms_since_first_commit,files_in_checkpoint,cumulative_files,cumulative_mib
+1,3698.47,0.00,100,100,12.500
+2,6947.11,3248.64,100,200,25.000
+3,10161.61,6463.14,100,300,37.500
+4,13255.55,9557.09,100,400,50.000
+5,16252.83,12554.37,100,500,62.500

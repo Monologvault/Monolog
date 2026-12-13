@@ -1,0 +1,2385 @@
+"""Connects MainWindow signals to the real MonoLog backend.
+
+Rules this file keeps:
+
+* Every vault mutation goes through the TaSkewer queue (`manager.skewer.push`)
+  with the same opcodes and keyword arguments monolog/cli.py uses. Nothing here
+  writes to the vault directly.
+* Every read of vaultdb / hashmap / cargo happens under `manager.io_lock` on a
+  pool thread (the in-memory SQLite map shares one cursor).
+* Services start and stop through cli.start_vault_services /
+  cli.stop_vault_services.
+
+Adapters (the only places this preview departs from a straight CLI call):
+  boot_services()     installs GuiTransferProgress and the NetworkWorker UI
+                      callbacks before cli.start_vault_services() starts the
+                      listener, so no tqdm bar and no input() fallback.
+  shutdown_vault()    drains the skewer queue before cli.stop_vault_services(),
+                      because TaSkewer.stop() exits without draining.
+  release_failed()    undoes a failed unlock or a cancelled clone without
+                      lock_vault(), which would write the (possibly empty)
+                      in-memory map back to the vault.
+  plan_ingest() / run_ingest()       the CLI's single-file ingest and
+                      ingest_folder(), split so the overwrite / keep-both
+                      question is a dialog between the halves.
+  plan_rename_folder() / run_rename_folder()   cli.rename_folder without input().
+  open_ghost() / save_ghost()        cli.open_and_track_ghost_file, split at
+                      its "press Enter when you are done" prompt.
+"""
+import hashlib
+import hmac
+import json
+import os
+import struct
+import sys
+import time
+import traceback
+
+import portalocker
+from PySide6.QtCore import QEvent, QObject, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtWidgets import QApplication, QFileDialog
+
+from monolog import cli, paths
+from monolog.crypto_core import AesGcm, MfaKdf, hashing
+from monolog.daemons import TaSkewer
+from monolog.network.network_worker import NetworkWorker
+from monolog.orchestrator import VaultManager
+from monolog.system import LocalOpcodes
+from monolog.system.ghostfile import GhostFileIO
+from monolog.vaultmap import VaultDatabase
+
+from monolog.gui import dialogs
+from monolog.gui.workers import GuiTransferProgress, TaskRunner, UiCallbackBridge
+
+# ~/MonoLog/Vaults when installed, <repo>/Vaults in a source checkout (see paths.py).
+VAULTS_DIR = paths.vaults_dir()
+AUTOLOCK_SECONDS = 10 * 60
+PAIRING_WINDOW_SECONDS = 10 * 60
+IMAGE_PREVIEW_LIMIT = 20 * 1024 * 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".ico"}
+TEXT_EXTS = {".txt", ".md", ".csv", ".log", ".json", ".py", ".ini", ".cfg", ".xml", ".yaml", ".yml"}
+# Base listen ports (NetworkWorker adds SV_NODE - 1). 65432 is the CLI's default.
+LISTEN_PORTS = (65432, 65442, 65452, 65462)
+# How long a finished progress card stays on screen before it goes.
+CARD_LINGER = 0.75
+
+# sync_state (see VaultDatabase) -> label and dot asset
+SYNC_VIEW = {
+    3: ("Synced", "dot_synced.svg"),
+    2: ("Retrying", "dot_pending.svg"),
+    1: ("Retrying", "dot_pending.svg"),
+    0: ("Sync off", "dot_pending.svg"),
+    -1: ("Local only", "dot_local.svg"),
+}
+
+CONNECT_RESULTS = {
+    "SYNC_OK": "Sync finished",
+    "PAIRED_OK": "Paired",
+    "UNPAIRED_BY_PEER": "The other device has removed this one from its trusted list",
+    "PAUSED": "Sync with this device is paused, or it is busy",
+    "PAIR_REJECTED": "The other device is not accepting connections right now",
+    "BUSY": "Another sync is already running",
+    "WIPED_PEER": "That device was marked compromised: its vault was wiped",
+    "SELF_WIPED": "This vault was marked compromised by the other device and has been wiped",
+    "PAIR_FAILED": "Pairing did not complete: wrong PIN, cancelled, or the two vaults differ. "
+                   "The console has the details.",
+    "SYNC_FAILED": "The sync session started but did not finish. The console has the details.",
+}
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+def human_size(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)} B"
+            return f"{n:.1f} {unit}" if n < 10 else f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.0f} TB"
+
+
+def fmt_time(ts) -> str:
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%d %b %Y, %H:%M", time.localtime(int(ts)))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def fmt_uuid(uuid: bytes) -> str:
+    h = uuid.hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}" if len(h) == 32 else h
+
+
+def fmt_eta(seconds) -> str:
+    if seconds is None or seconds < 0 or seconds > 99 * 3600:
+        return ""
+    seconds = int(seconds)
+    if seconds >= 3600:
+        return f"ETA {seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+    return f"ETA {seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def fingerprint(hash_bytes: bytes) -> str:
+    h = hash_bytes.hex()[:12].upper()
+    return " ".join(h[i:i + 4] for i in range(0, 12, 4))
+
+
+def friendly_error(message: str) -> str:
+    # AES-GCM raises cryptography's InvalidTag (empty message) when the lockbox
+    # does not open, i.e. a wrong master or weak password.
+    if message.strip() in ("InvalidTag", "invalid tag"):
+        return "Wrong master or weak password."
+    return message
+
+
+def log_open_failure(message: str, tb: str):
+    """A wrong password is an expected outcome, not a crash: one line, no
+    traceback. Anything else while opening a vault keeps its traceback."""
+    if friendly_error(message) != message:
+        print("[gui] unlock refused: wrong master or weak password", file=sys.stderr)
+    else:
+        print(tb, file=sys.stderr)
+
+
+def unique_path(path: str) -> str:
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(f"{stem} ({n}){ext}"):
+        n += 1
+    return f"{stem} ({n}){ext}"
+
+
+def vault_file(name: str) -> str:
+    return os.path.join(VAULTS_DIR, name if name.endswith(".scaf") else name + ".scaf")
+
+
+# ---------------------------------------------------------------------------
+# The Home page's vault list ("library"). Vaults can live anywhere; the list
+# remembers where. Removing one from Home forgets it; the file stays.
+# ---------------------------------------------------------------------------
+LIBRARY_FILE = ".monolog_home.json"     # inside Vaults/ (git-ignored; ~/MonoLog/Vaults when packaged)
+
+
+def library_path() -> str:
+    return os.path.join(VAULTS_DIR, LIBRARY_FILE)
+
+
+def load_library() -> dict:
+    lib = {"known": [], "hidden": [], "view": "grid"}
+    try:
+        with open(library_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        lib["known"] = [p for p in data.get("known", []) if isinstance(p, str)]
+        lib["hidden"] = [p for p in data.get("hidden", []) if isinstance(p, str)]
+        lib["view"] = "list" if data.get("view") == "list" else "grid"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return lib
+
+
+def save_library(lib: dict):
+    os.makedirs(VAULTS_DIR, exist_ok=True)
+    tmp = library_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(lib, f, indent=1)
+    os.replace(tmp, library_path())
+
+
+def same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def library_entries(lib: dict) -> list:
+    """Remembered vaults, plus any *.scaf in Vaults/ (e.g. made by the CLI) that
+    was not removed from Home."""
+    paths = []
+    for p in lib["known"]:
+        if not any(same_path(p, q) for q in paths):
+            paths.append(os.path.abspath(p))
+    if os.path.isdir(VAULTS_DIR):
+        for f in sorted(os.listdir(VAULTS_DIR), key=str.lower):
+            p = os.path.abspath(os.path.join(VAULTS_DIR, f))
+            if f.endswith(".scaf") and not any(same_path(p, q) for q in paths + lib["hidden"]):
+                paths.append(p)
+    entries = []
+    for path in paths:
+        missing = not os.path.isfile(path)
+        modified = "" if missing else time.strftime("%d %b %Y", time.localtime(os.path.getmtime(path)))
+        entries.append({"name": os.path.basename(path), "path": path, "folder": os.path.dirname(path),
+                        "modified": "Not found" if missing else modified, "missing": missing,
+                        "meta": "File not found" if missing else f"Modified {modified}"})
+    entries.sort(key=lambda e: e["name"].lower())
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Crash-recovery backups. VaultIO writes <vault>.ahs (header), .als (key
+# lockbox) and .ams (map pointer) before it changes those zones and deletes
+# them afterwards, so they only survive an interrupted write. They sit next
+# to the vault file, not in %APPDATA%.
+# ---------------------------------------------------------------------------
+BACKUP_SIZES = {".ahs": 23, ".als": 60, ".ams": 44}
+
+
+def vault_side_files(path: str) -> list:
+    """Files that belong to a vault: the .scaf, its sync ledger (.enc, as
+    VaultManager names it), the lock file and the crash-recovery backups."""
+    backups = [path + s for s in BACKUP_SIZES] + [path + s + ".restored" for s in BACKUP_SIZES]
+    return [path, os.path.splitext(path)[0] + ".enc", path + ".lock"] + backups
+
+
+def delete_vault_files(path: str, report=None) -> list:
+    """Deletes (does not zeroize) a vault and its side files. The .scaf goes
+    first: if another program has it open, nothing else is touched."""
+    os.remove(path)
+    removed = [path]
+    for extra in vault_side_files(path)[1:]:
+        if os.path.exists(extra):
+            try:
+                os.remove(extra)
+                removed.append(extra)
+            except OSError as exc:
+                print(f"[gui] could not delete {extra}: {exc}", file=sys.stderr)
+    return removed
+
+
+def vault_backups(path: str) -> dict:
+    found = {}
+    for suffix, size in BACKUP_SIZES.items():
+        try:
+            with open(path + suffix, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if len(data) == size:                      # rescue_vault() checks the same sizes
+            found[suffix] = data
+    return found
+
+
+def vault_opens_with_backups(path: str, backups: dict, master: str, weak: str) -> bool:
+    """Read-only dry run: would the vault decrypt (key, pointer and map) if
+    the backups replaced the zones they cover? Nothing is written."""
+    with open(path, "rb") as f:
+        head = f.read(127)
+    header = backups.get(".ahs", head[0:23])
+    lockbox = backups.get(".als", head[23:83])
+    pointer = backups.get(".ams", head[83:127])
+    magic, _major, _minor, _patch, salt = struct.unpack(">4sBBB16s", header)
+    if magic != b"SCAF":
+        return False
+    kek = MfaKdf(existing_salt=salt).derive(master, weak)
+    dek = AesGcm(kek).decrypt_cipherstream(lockbox[:12], lockbox[12:])      # wrong password -> raises
+    offset, length = struct.unpack(">QQ", AesGcm(dek).decrypt_cipherstream(pointer[:12], pointer[12:]))
+    if length:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            blob = f.read(length)
+        AesGcm(dek).decrypt_cipherstream(blob[:12], blob[12:])
+    return True
+
+
+def try_backup_rescue(manager, master: str, weak: str) -> list:
+    """Called when a vault did not open. If its backups make it open with
+    THIS password, restore them with the backend's VaultIO.rescue_vault().
+
+    This writes before the vault is booted, so there is no TaSkewer yet to
+    route it through. It runs while this process holds the vault's exclusive
+    OS lock (taken by VaultManager) and before any service, sync or skewer
+    thread exists, so nothing else can be writing the file."""
+    backups = vault_backups(manager.filepath)
+    if not backups:
+        return []
+    try:
+        if not vault_opens_with_backups(manager.filepath, backups, master, weak):
+            return []
+    except Exception:          # wrong password, or the backups do not help
+        return []
+    with manager.io_lock:
+        manager.vaultio.rescue_vault()
+    print(f"[gui] {os.path.basename(manager.filepath)} restored from backups {sorted(backups)}", file=sys.stderr)
+    return sorted(backups)
+
+
+def retire_backups(path: str, used: list):
+    """After a successful rescue, keep the used backups as *.restored (never
+    applied again automatically) instead of deleting them."""
+    for suffix in used:
+        try:
+            os.replace(path + suffix, path + suffix + ".restored")
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Backend operations (run on pool threads; `report` sends progress to the UI)
+# ---------------------------------------------------------------------------
+def release_failed(manager):
+    """Undo a failed open or a cancelled clone WITHOUT lock_vault().
+
+    lock_vault() calls sync_map_to_disc(). boot_vault() creates an empty
+    VaultMap before it decrypts the map on disk, so if anything after that
+    fails, lock_vault() would overwrite the vault's real map with an empty
+    one. This drops the in-memory state, zeroes the keys and gives back the
+    OS lock, and writes nothing."""
+    with manager.io_lock:
+        for name in ("hashmap", "vaultdb", "ledger"):
+            obj = getattr(manager, name, None)
+            if obj is None:
+                continue
+            try:
+                if name == "hashmap":
+                    obj.destroy()
+                elif name == "vaultdb":
+                    obj.close_connection()
+                else:
+                    obj.close()
+            except Exception:
+                pass
+            setattr(manager, name, None)
+        for name in ("kek_hash", "dek"):
+            key = getattr(manager, name, None)
+            if key:
+                key[:] = b"\x00" * len(key)
+            setattr(manager, name, None)
+        handle = getattr(manager, "os_lock_handle", None)
+        if handle is not None and not handle.closed:
+            try:
+                portalocker.unlock(handle)
+            except Exception:
+                pass
+            handle.close()
+            try:
+                os.remove(manager.lock_filepath)
+            except OSError:
+                pass
+
+
+def boot_services(manager, bridge: UiCallbackBridge) -> str:
+    """cli.start_vault_services(), with the GUI progress tracker and the
+    NetworkWorker callbacks installed before the listener starts."""
+    manager.progress = GuiTransferProgress()
+    if not getattr(manager, "skewer", None):
+        manager.skewer = TaSkewer(manager)          # before the worker, as in the CLI
+    # The default port (65432) lies in the OS ephemeral range, so any app's
+    # outgoing connection can be holding it (WinError 10013 / 10048). Peers find
+    # each other's port through mDNS, so another port works just as well.
+    last_error = None
+    for port in LISTEN_PORTS:
+        try:
+            if not getattr(manager, "worker", None):
+                manager.worker = NetworkWorker(vault_manager=manager, port=port)
+            bridge.install(manager.worker)
+            cli.start_vault_services(manager)
+            return ""
+        except OSError as exc:
+            last_error = exc
+            worker, manager.worker = getattr(manager, "worker", None), None
+            if worker is not None:
+                print(f"[gui] port {worker.port} unavailable ({exc}); trying another", file=sys.stderr)
+                try:
+                    worker.stop()                   # withdraw its mDNS record too
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001 - the vault stays usable offline
+            last_error = exc
+            break
+    return f"The network did not start ({last_error}). Files work; sync and pairing do not."
+
+
+def unlock_vault(path, master, weak, bridge, report=None):
+    manager = VaultManager(path)
+    manager.gui_rescued = []
+    try:
+        try:
+            manager.unlock_hash(master, weak)
+            manager.boot_vault()
+        except Exception:
+            # Right password but a damaged header/lockbox/pointer? Its backups
+            # may fix it. A wrong password fails the dry run and changes nothing.
+            used = try_backup_rescue(manager, master, weak)
+            if not used:
+                raise
+            manager.unlock_hash(master, weak)
+            manager.boot_vault()
+            retire_backups(path, used)
+            manager.gui_rescued = used
+    except Exception:
+        release_failed(manager)
+        raise
+    return manager, boot_services(manager, bridge)
+
+
+def create_vault(path, master, weak, bridge, report=None):
+    if os.path.exists(path):
+        raise FileExistsError(f"{os.path.basename(path)} already exists.")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    manager = VaultManager(path)
+    try:
+        manager.create_new_vault(master, weak)
+        # create_new_vault() never sets manager.salt (unlock_hash() does), and
+        # CHANGE_PASS reads it. Read it back from the header: no write.
+        manager.salt = manager.vaultio.read_header()[4]
+    except Exception:
+        release_failed(manager)
+        raise
+    return manager, boot_services(manager, bridge)
+
+
+def shutdown_vault(manager, report=None):
+    """Lock without losing queued work: stop new syncs, let a running session
+    and every queued skewer task finish, then cli.stop_vault_services() and
+    lock_vault()."""
+    daemon = getattr(manager, "sync_daemon", None)
+    if daemon:
+        daemon.stop()
+    worker = getattr(manager, "worker", None)
+    if worker:
+        try:
+            if worker.pairing_mode:
+                worker.disable_pairing_mode()
+        except Exception:
+            pass
+        if worker.sync_lock.acquire(timeout=30):    # a sync session holds this
+            worker.sync_lock.release()
+    skewer = getattr(manager, "skewer", None)
+    if skewer and skewer.running:
+        skewer.task_queue.join()
+    cli.stop_vault_services(manager)
+    manager.lock_vault()
+
+
+def snapshot_files(manager, report=None):
+    with manager.io_lock:
+        states = manager.get_sync_states()
+        files = []
+        for uuid, v_ts in manager.vaultdb.get_active_files():
+            meta = manager.vaultdb.get_meta(uuid, v_ts)
+            if meta:
+                files.append({
+                    "uuid": uuid,
+                    "v_ts": v_ts,
+                    "path": meta["virtual_path"],
+                    "size": meta.get("size_bytes") or 0,
+                    "state": states.get(uuid, VaultDatabase.SYNC_FULL),
+                })
+    files.sort(key=lambda f: f["path"].lower())
+    return files
+
+
+def plan_ingest(manager, paths, folder, report=None):
+    """Where each dropped file / folder lands, and what already exists there."""
+    with manager.io_lock:
+        taken = manager._index_active_paths()
+    items = []
+    for src in paths:
+        src = os.path.abspath(src)
+        name = os.path.basename(os.path.normpath(src))
+        if os.path.isdir(src):
+            relatives, total = [], 0
+            for root, _dirs, names in os.walk(src):
+                for n in names:
+                    p = os.path.join(root, n)
+                    try:
+                        total += os.path.getsize(p)
+                        relatives.append(os.path.relpath(p, src))
+                    except OSError:
+                        pass
+            prefix = folder + name
+            targets = [manager._virtual_join(prefix, rel) for rel in relatives]
+            items.append({
+                "kind": "folder", "source": src, "name": name, "prefix": prefix,
+                "files": len(relatives), "bytes": total,
+                "clashes": [t for t in targets if t in taken],
+                "too_long": sum(1 for t in targets if not cli.fits_path_limit(t)),
+            })
+        elif os.path.isfile(src):
+            target = folder + name
+            ok = cli.fits_path_limit(target)
+            if ok:
+                target = VaultDatabase._normalize_paths(target)[0]
+            items.append({
+                "kind": "file", "source": src, "name": name, "target": target,
+                "bytes": os.path.getsize(src), "clash": taken.get(target) if ok else None,
+                "too_long": not ok,
+            })
+    return items
+
+
+def run_ingest(manager, items, keep_both, report=None):
+    """LOCAL_INGEST per file and LOCAL_BATCH per folder, as the CLI pushes them."""
+    skewer = manager.skewer
+    files = [i for i in items if i["kind"] == "file" and not i["too_long"]]
+    folders = [i for i in items if i["kind"] == "folder" and i["files"]]
+    with manager.io_lock:
+        before = len(manager.vaultdb.get_active_files())
+    t0 = time.perf_counter()
+    expected = []
+    for n, item in enumerate(files):
+        report({"kind": "files", "title": item["name"], "done": n, "total": len(files)})
+        target, extra = item["target"], {}
+        if item["clash"]:
+            if keep_both:
+                with manager.io_lock:
+                    target = manager.vaultdb.assign_name(target)
+            else:
+                extra = {"existing_uuid": item["clash"][0], "existing_v_ts": item["clash"][1]}
+        skewer.push(LocalOpcodes.LOCAL_INGEST, source_path=item["source"], virtual_path=target, **extra)
+        skewer.task_queue.join()
+        expected.append(target)
+    if files:
+        report({"kind": "files", "title": files[-1]["name"], "done": len(files), "total": len(files)})
+    for item in folders:
+        report({"kind": "folder", "title": item["name"], "files": item["files"]})
+        skewer.push(LocalOpcodes.LOCAL_BATCH, folder_path=item["source"], vault_prefix=item["prefix"],
+                    overwrite_existing=not keep_both, show_progress=True)
+        skewer.task_queue.join()
+    with manager.io_lock:
+        after = len(manager.vaultdb.get_active_files())
+        present = manager._index_active_paths()
+    return {
+        "added": after - before,
+        "total": len(files) + sum(i["files"] for i in folders),
+        "failed": sum(1 for t in expected if t not in present),
+        "bytes": sum(i["bytes"] for i in files) + sum(i["bytes"] for i in folders),
+        "elapsed": time.perf_counter() - t0,
+    }
+
+
+def run_delete(manager, entries, report=None):
+    """cli.delete_entries: one LOCAL_DELETE per file through the skewer."""
+    for uuid, v_ts, _path in entries:
+        manager.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts)
+    manager.skewer.task_queue.join()
+    with manager.io_lock:
+        still = {u for u, _ in manager.vaultdb.get_active_files()}
+    failed = sum(1 for u, _t, _p in entries if u in still)
+    return len(entries) - failed, failed
+
+
+def run_rename_file(manager, uuid, v_ts, new_path, report=None):
+    manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=new_path)
+    manager.skewer.task_queue.join()
+    with manager.io_lock:
+        active = dict(manager.vaultdb.get_active_files())
+        meta = manager.vaultdb.get_meta(uuid, active[uuid]) if uuid in active else None
+    return meta["virtual_path"] if meta else None
+
+
+def plan_rename_folder(manager, old_dir, new_dir, report=None):
+    plan = []
+    with manager.io_lock:
+        for uuid, v_ts in manager.vaultdb.get_active_files():
+            meta = manager.vaultdb.get_meta(uuid, v_ts)
+            if meta and meta["virtual_path"].startswith(old_dir):
+                plan.append((uuid, v_ts, new_dir + meta["virtual_path"][len(old_dir):]))
+        taken = set(manager._index_active_paths())
+    too_long = sum(1 for _u, _t, p in plan if not cli.fits_path_limit(p))
+    clashes = 0 if too_long else sum(1 for _u, _t, p in plan if VaultDatabase._normalize_paths(p)[0] in taken)
+    return {"plan": plan, "too_long": too_long, "clashes": clashes}
+
+
+def run_rename_folder(manager, plan, report=None):
+    """cli.rename_folder: one LOCAL_RENAME per file under the folder."""
+    for uuid, v_ts, new_path in plan:
+        manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=new_path)
+    manager.skewer.task_queue.join()
+    return len(plan)
+
+
+def list_deleted(manager, report=None):
+    """Files with no live version: the latest deleted version of each, as
+    the CLI's "Restore a Deleted / Archived Version" lists them. Read-only."""
+    with manager.io_lock:
+        active = {u for u, _ in manager.vaultdb.get_active_files()}
+        latest = {}
+        for row in manager.vaultdb.get_complete_meta():
+            u, ts = row["uuid"], row["v_ts"]
+            if not row["is_active"] and u not in active and ts > latest.get(u, (-1, None))[0]:
+                latest[u] = (ts, row)
+    items = []
+    for uuid, (v_ts, row) in latest.items():
+        stored = row.get("virtual_path") or ""
+        path, _, stamp = stored.partition(".del_")
+        deleted = int(stamp) if stamp.isdigit() else None
+        items.append({"uuid": uuid, "v_ts": v_ts, "path": path or stored,
+                      "size": row.get("size_bytes") or 0, "deleted": deleted})
+    items.sort(key=lambda i: -(i["deleted"] or 0))
+    return items
+
+
+def run_restore(manager, items, report=None):
+    """One LOCAL_RESTORE per file, as the CLI does. Returns (restored, failed):
+    the skewer swallows errors, so success is read back from the vault."""
+    for item in items:
+        manager.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=item["uuid"], active_v_ts=0,
+                            archived_v_ts=item["v_ts"])
+    manager.skewer.task_queue.join()
+    with manager.io_lock:
+        active = {u for u, _ in manager.vaultdb.get_active_files()}
+    ok = sum(1 for i in items if i["uuid"] in active)
+    return ok, len(items) - ok
+
+
+def run_defragment(manager, report=None):
+    """VACUUM through the skewer (CLI option 7). Returns (bytes before, after)."""
+    before = os.path.getsize(manager.filepath)
+    manager.skewer.push(LocalOpcodes.VACUUM)
+    manager.skewer.task_queue.join()
+    return before, os.path.getsize(manager.filepath)
+
+
+def run_change_password(manager, old_mp, old_wp, new_mp, new_wp, report=None):
+    """CHANGE_PASS through the skewer (CLI option 9). The current password is
+    checked first (read-only), because a failure inside the skewer is only
+    printed; afterwards the header is read back to confirm the change."""
+    kek = MfaKdf(existing_salt=bytes(manager.salt)).derive(old_mp, old_wp)
+    if not hmac.compare_digest(bytes(kek), bytes(manager.kek_hash)):
+        raise PermissionError("The current master password or PIN is wrong.")
+    old_salt = bytes(manager.salt)
+    manager.skewer.push(LocalOpcodes.CHANGE_PASS, old_mp=old_mp, old_wp=old_wp, new_mp=new_mp, new_wp=new_wp)
+    manager.skewer.task_queue.join()
+    with manager.io_lock:
+        new_salt = manager.vaultio.read_header()[4]
+    if new_salt == old_salt:
+        raise RuntimeError("The password was not changed. The console has the details.")
+    return True
+
+
+def run_sync_policy(manager, uuids, local_only, report=None):
+    for uuid in uuids:
+        manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=uuid, local_only=local_only)
+    manager.skewer.task_queue.join()
+    return len(uuids)
+
+
+def decrypt_to(manager, uuid, v_ts, write):
+    """Read-only decrypt, chunk by chunk (as open_and_track_ghost_file does)."""
+    with manager.io_lock:
+        chunks = manager.hashmap.get_meta(uuid, v_ts)
+        if not chunks:
+            raise FileNotFoundError("The file's chunks are missing from the vault map.")
+        aes = AesGcm(manager.dek)
+        for chunk in chunks:
+            ct = manager.vaultio.read_cargo(chunk["start"], chunk["end"])
+            write(aes.decrypt_cipherstream(chunk["iv"], ct))
+
+
+def run_export(manager, entries, dest_dir, report=None):
+    """Decrypts to the chosen OS folder. entries: (uuid, v_ts, relative path)."""
+    written = []
+    for n, (uuid, v_ts, rel) in enumerate(entries):
+        report({"title": os.path.basename(rel), "done": n, "total": len(entries)})
+        out = unique_path(os.path.join(dest_dir, *rel.split("/")))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "wb") as fh:
+            decrypt_to(manager, uuid, v_ts, fh.write)
+        written.append(out)
+    report({"title": "", "done": len(entries), "total": len(entries)})
+    return written
+
+
+def load_preview(manager, uuid, v_ts, report=None):
+    """Decrypts an image into RAM only (never to disk) for the preview pane.
+
+    The plaintext is collected in a bytearray so the caller can zero it right
+    after Qt has decoded it. The per-chunk `bytes` that AES-GCM returns are
+    immutable and are dropped here; Python frees them but cannot wipe them."""
+    buf = bytearray()
+    decrypt_to(manager, uuid, v_ts, buf.extend)
+    return buf
+
+
+def wipe(buf):
+    if isinstance(buf, bytearray):
+        buf[:] = b"\x00" * len(buf)
+
+
+def open_ghost(manager, uuid, v_ts, report=None):
+    """cli.open_and_track_ghost_file, up to and including the launch."""
+    with manager.io_lock:
+        meta = manager.vaultdb.get_meta(uuid, v_ts)
+    if not meta:
+        raise FileNotFoundError("File metadata is missing from the vault.")
+    ghost_io = GhostFileIO()
+    name = os.path.basename(meta["virtual_path"])
+    ghost_path = ghost_io.create_ghost_path(name)
+    decrypt_to(manager, uuid, v_ts, lambda pt: ghost_io.write_decrypted_chunk(ghost_path, pt))
+    with open(ghost_path, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).digest()
+    session = {
+        "uuid": uuid, "v_ts": v_ts, "name": name, "ghost_io": ghost_io, "ghost_path": ghost_path,
+        "original_hash": original_hash, "original_mtime": os.path.getmtime(ghost_path),
+        "original_size": os.path.getsize(ghost_path),
+    }
+    ghost_io.launch_file(ghost_path)
+    return session
+
+
+def save_ghost(manager, session, report=None):
+    """The LOCAL_EDIT push the CLI makes after 'press Enter'. reingest_edit
+    re-ingests only if the file changed, and shreds the ghost either way."""
+    manager.skewer.push(
+        LocalOpcodes.LOCAL_EDIT,
+        ghost_filepath=session["ghost_path"],
+        original_hash=session["original_hash"],
+        original_mtime=session["original_mtime"],
+        original_size=session["original_size"],
+        uuid=session["uuid"],
+        active_v_ts=session["v_ts"],
+        ghost_io=session["ghost_io"],
+    )
+    manager.skewer.task_queue.join()
+    with manager.io_lock:
+        active = dict(manager.vaultdb.get_active_files())
+    try:
+        session["ghost_io"].wipe_session()
+    except Exception:
+        traceback.print_exc()
+    return active.get(session["uuid"]) != session["v_ts"]
+
+
+def discard_ghost(session, report=None):
+    ghost_io = session["ghost_io"]
+    ghost_io.secure_shred(session["ghost_path"])
+    ghost_io.wipe_session()
+
+
+def read_ledger(manager, report=None):
+    names = {0: "Delete", 1: "Rename", 2: "Edit", 3: "Ingest"}
+    rows = []
+    with manager.io_lock:
+        local_only = manager.local_only_uuids()
+        for uuid, meta_ts, action, data_ts, is_del in manager.ledger.get_ledger():
+            meta = manager.vaultdb.get_meta(uuid, meta_ts)
+            path = meta["virtual_path"] if meta else "(deleted)"
+            rows.append({
+                "cells": [path, names.get(action, str(action)), fmt_time(data_ts), fmt_time(meta_ts),
+                          "yes" if is_del else "no", "Local only" if uuid in local_only else "Shared",
+                          "…" + uuid.hex()[-8:]],
+                "dot": "dot_local.svg" if uuid in local_only else "dot_synced.svg",
+            })
+    rows.sort(key=lambda r: r["cells"][0].lower())
+    return rows
+
+
+def display_name(raw_name: str) -> str:
+    return raw_name.replace("._monolog-sync._tcp.local.", "").replace("._monolog-pair._tcp.local.", "")
+
+
+def scan_peers(worker, modes=("SYNC", "PAIR"), report=None):
+    """cli.scan_and_connect_peer's discovery and filter, without the menu."""
+    found = {}
+    for mode in modes:
+        peers = worker.discovery.scan_for_devices(scan_time_seconds=5, mode=mode)
+        for raw_name, data in peers.items():
+            hash_str = data.get("ML-DSA-HASH", "")
+            if not hash_str:
+                continue
+            peer_hash = hashing.hash_convert_bytes(hash_str)
+            trusted = worker.peers.is_device_trusted(peer_hash, worker.vault_id)
+            compromised = worker.peers.check_if_compromised(peer_hash)
+            beacon = data.get("mode", mode)
+            if beacon == "SYNC" and not trusted and not compromised:
+                continue                       # strangers' sync beacons stay hidden (the CLI's filter)
+            name = display_name(raw_name)
+            if trusted:
+                name = trusted.get("nickname") or trusted.get("device_name") or name
+            if peer_hash in found and found[peer_hash]["mode"] == "PAIR":
+                continue                       # keep the PAIR beacon if a device shows both
+            found[peer_hash] = {
+                "name": name, "short_hash": hash_str[:8], "hash": peer_hash,
+                "ip": data["ip"], "port": data["port"], "mode": beacon,
+                "trusted": bool(trusted), "paused": bool(trusted and trusted.get("is_paused") == 1),
+                "compromised": bool(compromised),
+            }
+    return list(found.values())
+
+
+def connect_peer(worker, peer, report=None):
+    """_route_outbound_connection, with its result checked.
+
+    NetworkWorker catches errors inside pairing and inside a sync session and
+    still returns "PAIRED_OK" / "SYNC_OK" (a wrong PIN or an aborted sync
+    included). So: a pairing counts only if the peer is now trusted, and a
+    sync only if update_last_seen() ran, which happens on a clean finish."""
+    t0 = time.perf_counter()
+    started = int(time.time())
+    status = worker._route_outbound_connection(peer["ip"], peer["port"], peer["hash"])
+    if status == "PAIRED_OK" and not worker.peers.is_device_trusted(peer["hash"], worker.vault_id):
+        status = "PAIR_FAILED"              # (after a clone, vault_id is the new vault's)
+    elif status == "SYNC_OK":
+        if (worker.peers.get_last_seen(peer["hash"], worker.vault_id) or 0) < started:
+            status = "SYNC_FAILED"
+    return status, time.perf_counter() - t0
+
+
+def set_pairing_mode(worker, on, report=None):
+    if on:
+        worker.enable_pairing_mode()
+    else:
+        worker.disable_pairing_mode()
+    return on
+
+
+def prepare_clone(path, bridge, report=None):
+    """CLI main-menu option 3, up to the peer list: a key-less VaultManager
+    and a temporary NetworkWorker on the clone port."""
+    if os.path.exists(path):
+        raise FileExistsError(f"{os.path.basename(path)} already exists.")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp_manager = VaultManager(path)
+    temp_manager.progress = GuiTransferProgress()
+    node_id = int(os.getenv("SV_NODE", "1"))
+    try:
+        worker = NetworkWorker(vault_manager=temp_manager, port=65431 + node_id)
+    except Exception:
+        release_failed(temp_manager)
+        raise
+    # The clone worker is never start()ed, and start() is what creates the
+    # trusted-devices table. On a fresh machine the clone could then not record
+    # the source device as trusted (add_trusted_device fails: no such table).
+    worker.peers.create_db()
+    bridge.install(worker)
+    return temp_manager, worker
+
+
+def finish_clone(temp_manager, worker, bridge, report=None):
+    worker.stop()                                   # the temporary worker, as the CLI does
+    return temp_manager, boot_services(temp_manager, bridge)
+
+
+def cancel_clone(temp_manager, worker, report=None):
+    if worker is not None:
+        if worker.sync_lock.acquire(timeout=30):    # let a running transfer end first
+            worker.sync_lock.release()
+        try:
+            worker.stop()
+        except Exception:
+            pass
+    if temp_manager is not None:
+        release_failed(temp_manager)
+
+
+# ---------------------------------------------------------------------------
+# Folder view (pure)
+# ---------------------------------------------------------------------------
+def folder_rows(snapshot, folder: str, query: str, extra_folders):
+    q = query.strip().lower()
+    subfolders, files = {}, []
+
+    def bucket(name):
+        return subfolders.setdefault(name, {"children": set(), "size": 0, "latest": 0, "states": set(),
+                                            "files": 0})
+
+    for f in snapshot:
+        path = f["path"]
+        if not path.startswith(folder):
+            continue
+        rest = path[len(folder):]
+        if q:
+            if q in rest.lower():
+                files.append((rest, f))
+            continue
+        if "/" in rest:
+            name, tail = rest.split("/", 1)
+            d = bucket(name)
+            d["children"].add(tail.split("/", 1)[0])
+            d["size"] += f["size"]
+            d["latest"] = max(d["latest"], f["v_ts"])
+            d["states"].add(f["state"])
+            d["files"] += 1
+        else:
+            files.append((rest, f))
+    if not q:
+        for extra in extra_folders:
+            if extra.startswith(folder) and extra != folder:
+                bucket(extra[len(folder):].split("/", 1)[0])
+
+    rows = []
+    for name in sorted(subfolders, key=str.lower):
+        d = subfolders[name]
+        states = d["states"]
+        if not states:
+            label, dot = "Empty", "dot_local.svg"
+        elif states == {VaultDatabase.SYNC_FULL}:
+            label, dot = SYNC_VIEW[3]
+        elif states == {VaultDatabase.SYNC_LOCAL}:
+            label, dot = SYNC_VIEW[-1]
+        elif states & {0, 1, 2}:
+            label, dot = "Needs attention", "dot_pending.svg"
+        else:
+            label, dot = "Partly local", "dot_local.svg"
+        count = len(d["children"])
+        rows.append({
+            "name": name, "date": fmt_time(d["latest"]), "size": f"{count} item{'s' if count != 1 else ''}",
+            "sync": label, "dot": dot, "icon": "row_folder.svg",
+            "payload": {"kind": "folder", "name": name, "path": folder + name + "/", "size": d["size"],
+                        "files": d["files"], "latest": d["latest"]},
+        })
+    for rest, f in sorted(files, key=lambda x: x[0].lower()):
+        ext = os.path.splitext(rest)[1].lower()
+        icon_name = "row_image.svg" if ext in IMAGE_EXTS else ("row_text.svg" if ext in TEXT_EXTS else "row_file.svg")
+        label, dot = SYNC_VIEW.get(f["state"], ("Unknown", "dot_pending.svg"))
+        rows.append({
+            "name": rest, "date": fmt_time(f["v_ts"]), "size": human_size(f["size"]),
+            "sync": label, "dot": dot, "icon": icon_name,
+            "payload": {"kind": "file", "name": os.path.basename(rest), "path": f["path"], "uuid": f["uuid"],
+                        "v_ts": f["v_ts"], "size": f["size"], "state": f["state"]},
+        })
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Controller
+# ---------------------------------------------------------------------------
+class VaultController(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.w = window
+        self.runner = TaskRunner(self)
+        self.bridge = UiCallbackBridge(self)
+        self.manager = None
+        self.vault_path = ""
+        self.network_warning = ""
+        self.folder = "/"
+        self.query = ""
+        self.snapshot = []
+        self.extra_folders = set()
+        self._writes = 0                 # vault tasks in flight (lock waits for these)
+        self._snapshot_busy = False
+        self._preview_key = None
+        self._job = None                 # ingest / export shown on the ingest card
+        self._card_key = None
+        self._card_dismissed = None
+        self._last_activity = time.monotonic()
+        self._notice = ("", 0.0)               # (text, monotonic expiry) shown in the status bar
+        self._pin_dialog = None
+        self._ghosts = {}                # id(session) -> (session, EditSessionDialog)
+        self._clone = None
+        self._peers = []
+        self._peer_busy = {}
+        self._scanning = False
+        self._shutting_down = False
+        self._card_held = {}             # card -> (last state, monotonic time it was last live)
+        self._library = load_library()
+        self._unlock_dialog = None
+
+        self.bridge.pinRequested.connect(self._on_pin_requested)
+        self.bridge.pinDisplayed.connect(self._on_pin_displayed)
+        self.bridge.credsRequested.connect(self._on_creds_requested)
+        window.vault.explorer.ingest_card.closeClicked.connect(self._dismiss_card)
+
+        self.progress_timer = QTimer(self)
+        self.progress_timer.setInterval(100)
+        self.progress_timer.timeout.connect(self._poll_progress)
+        self.progress_timer.start()
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self._tick)
+        self.refresher = QTimer(self)
+        self.refresher.setInterval(2500)
+        self.refresher.timeout.connect(self._periodic_refresh)
+        self.pairing_timer = QTimer(self)
+        self.pairing_timer.setSingleShot(True)
+        self.pairing_timer.setInterval(PAIRING_WINDOW_SECONDS * 1000)
+        self.pairing_timer.timeout.connect(lambda: self._set_beacon(False))
+        self.preview_debounce = QTimer(self)
+        self.preview_debounce.setSingleShot(True)
+        self.preview_debounce.setInterval(150)
+        self.preview_debounce.timeout.connect(self._update_preview)
+
+        QApplication.instance().installEventFilter(self)
+        self._connect_window()
+        window.shutdown_handler = self.shutdown_and_close
+        self.reload_vault_list()
+
+    # -- wiring ----------------------------------------------------------------
+    def _connect_window(self):
+        w = self.w
+        w.createVaultRequested.connect(self.create_vault)
+        w.openVaultFileRequested.connect(self.open_vault_file)
+        w.unlockRequested.connect(self.unlock)
+        w.cloneRequested.connect(self.clone_vault)
+        w.ingestFilesRequested.connect(self.pick_files)
+        w.ingestFolderRequested.connect(self.pick_folder)
+        w.newFolderRequested.connect(self.new_folder)
+        w.openRequested.connect(self.open_selected)
+        w.exportRequested.connect(self.export_selected)
+        w.deleteRequested.connect(self.delete_selected)
+        w.renameRequested.connect(self.rename_selected)
+        w.propertiesRequested.connect(self.show_properties)
+        w.syncPolicyRequested.connect(self.set_sync_policy)
+        w.pathsDropped.connect(self.ingest_paths)
+        w.navigateRequested.connect(self.navigate)
+        w.activateRequested.connect(self.activate)
+        w.searchChanged.connect(self._search)
+        w.selectionChanged.connect(self._selection_changed)
+        w.refreshRequested.connect(self.refresh_files)
+        w.tabChanged.connect(self._tab_changed)
+        w.lockRequested.connect(lambda: self.lock())
+        w.closeVaultRequested.connect(lambda: self.lock())     # Exit Vault: back to Home, app stays
+        w.exitRequested.connect(w.close)
+        w.changePasswordRequested.connect(self.change_password)
+        w.defragmentRequested.connect(self.defragment)
+        w.restoreDeletedRequested.connect(self.restore_deleted)
+        w.showVaultInFolderRequested.connect(self.show_vault_in_folder)
+        w.removeVaultRequested.connect(self.remove_vault_from_home)
+        w.deleteVaultRequested.connect(self.delete_vault)
+        w.vaultViewModeChanged.connect(self._set_home_view)
+        w.autoSyncToggled.connect(self._toggle_auto_sync)
+        w.beaconToggled.connect(self._set_beacon)
+        w.scanPeersRequested.connect(self.scan_peers)
+        w.trustedDevicesRequested.connect(self.show_trusted)
+        w.ledgerRequested.connect(self.show_ledger)
+        w.peerActionRequested.connect(self.peer_action)
+        w.trustedActionRequested.connect(self.trusted_action)
+        w.activity.connect(self._touch)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel):
+            self._touch()
+        return False
+
+    def _touch(self):
+        self._last_activity = time.monotonic()
+
+    # -- task helpers ----------------------------------------------------------
+    def run(self, fn, *args, on_done=None, on_error=None, on_progress=None, **kwargs):
+        """Background task that does not touch the vault (network, shredding)."""
+        return self.runner.run(fn, *args, on_done=on_done, on_error=on_error or self._task_failed,
+                               on_progress=on_progress, **kwargs)
+
+    def vault_task(self, fn, *args, on_done=None, on_error=None, on_progress=None, **kwargs):
+        """Background task that reads or writes the open vault. Locking waits
+        until none of these are running."""
+        self._writes += 1
+
+        def finished(result):
+            self._writes -= 1
+            if on_done:
+                on_done(result)
+
+        def failed(message, tb):
+            self._writes -= 1
+            (on_error or self._task_failed)(message, tb)
+
+        return self.runner.run(fn, *args, on_done=finished, on_error=failed, on_progress=on_progress, **kwargs)
+
+    def _task_failed(self, message, tb):
+        print(tb, file=sys.stderr)
+        self.inform("Something went wrong", friendly_error(message), danger=True)
+
+    def inform(self, title, message, danger=False, details=""):
+        dialogs.MessageDialog(self.w, title, message, danger=danger, details=details).exec()
+
+    def confirm(self, title, message, ok_text="OK", danger=False) -> bool:
+        dlg = dialogs.ChoiceDialog(self.w, title, message,
+                                   [(None, "Cancel", "secondary"), ("ok", ok_text, "danger" if danger else "primary")],
+                                   danger=danger)
+        dlg.exec()
+        return dlg.choice == "ok"
+
+    def _live(self, manager) -> bool:
+        """True while `manager` is still the open vault (not locked meanwhile)."""
+        return manager is not None and manager is self.manager and not self._shutting_down
+
+    # =======================================================================
+    # Welcome: vault list, create, unlock, clone
+    # =======================================================================
+    def reload_vault_list(self):
+        os.makedirs(VAULTS_DIR, exist_ok=True)
+        self.w.welcome.set_view_mode(self._library["view"])
+        self.w.welcome.set_vaults(library_entries(self._library))
+
+    def _save_library(self):
+        try:
+            save_library(self._library)
+        except OSError as exc:
+            print(f"[gui] could not save the vault list: {exc}", file=sys.stderr)
+
+    def remember_vault(self, path: str):
+        lib = self._library
+        lib["hidden"] = [p for p in lib["hidden"] if not same_path(p, path)]
+        if not any(same_path(p, path) for p in lib["known"]):
+            lib["known"].append(os.path.abspath(path))
+        self._save_library()
+        self.reload_vault_list()
+
+    def _forget_vault(self, path: str, hide: bool):
+        lib = self._library
+        lib["known"] = [p for p in lib["known"] if not same_path(p, path)]
+        if hide and not any(same_path(p, path) for p in lib["hidden"]):
+            lib["hidden"].append(os.path.abspath(path))       # keeps a Vaults/ file off Home
+        elif not hide:
+            lib["hidden"] = [p for p in lib["hidden"] if not same_path(p, path)]
+        self._save_library()
+        self.reload_vault_list()
+
+    def _set_home_view(self, mode: str):
+        self._library["view"] = mode
+        self._save_library()
+
+    def show_vault_in_folder(self, path: str):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
+
+    def remove_vault_from_home(self, path: str):
+        self._forget_vault(path, hide=True)
+        self.w.welcome.set_selected("")
+
+    def delete_vault(self, path: str):
+        if self._busy_elsewhere():
+            return
+        name = os.path.basename(path)
+        if not self.confirm("Delete vault",
+                            f"Delete {name} and its sync ledger from this computer? Everything in it is lost "
+                            "unless another device still has a copy. The files are deleted, not securely "
+                            f"wiped.\n\n{path}", "Delete vault", danger=True):
+            return
+
+        def done(removed):
+            self._forget_vault(path, hide=False)
+            self.inform("Vault deleted", f"Deleted {len(removed)} file(s) belonging to {name}.")
+
+        def failed(msg, tb):
+            print(tb, file=sys.stderr)
+            self.inform("Delete vault", f"{name} could not be deleted ({msg}). Is it open in another "
+                        "program, such as the CLI?", danger=True)
+
+        self.run(delete_vault_files, path, on_done=done, on_error=failed)
+
+    def open_vault_file(self):
+        path, _ = QFileDialog.getOpenFileName(self.w, "Open a vault", VAULTS_DIR, "MonoLog vaults (*.scaf)")
+        if path:
+            path = os.path.abspath(path)
+            self.remember_vault(path)
+            self.unlock(path)
+
+    def _ask_new_vault_path(self, title: str, default_name: str):
+        """Save dialog for a new .scaf anywhere. None if cancelled or taken."""
+        os.makedirs(VAULTS_DIR, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self.w, title, os.path.join(VAULTS_DIR, default_name),
+                                              "MonoLog vaults (*.scaf)",
+                                              options=QFileDialog.DontConfirmOverwrite)
+        if not path:
+            return None
+        path = os.path.abspath(path if path.lower().endswith(".scaf") else path + ".scaf")
+        if os.path.exists(path):
+            self.inform(title, f"{os.path.basename(path)} already exists there. Choose another name; "
+                        "an existing vault is never overwritten.", danger=True)
+            return None
+        return path
+
+    def _busy_elsewhere(self) -> bool:
+        return self.manager is not None or self._clone is not None or self._shutting_down
+
+    def unlock(self, path):
+        if self._busy_elsewhere():
+            return
+        if self._unlock_dialog is not None:      # a double-click must not open two dialogs
+            return
+        if not os.path.isfile(path):
+            return self.inform("Vault not found", f"{path} does not exist any more. Right-click it on the "
+                               "Home page to remove it from the list.", danger=True)
+        self.w.welcome.set_selected(path)
+        dlg = dialogs.UnlockDialog(self.w, os.path.basename(path))
+        self._unlock_dialog = dlg
+
+        def done(result):
+            manager, warning = result
+            dlg.done(1)
+            self.remember_vault(path)
+            self._enter_vault(manager, path, warning)
+            if getattr(manager, "gui_rescued", None):
+                self.inform("Vault repaired", "The vault did not open normally, but your password was "
+                            "right, so it was repaired from its crash-recovery backups ("
+                            + ", ".join(manager.gui_rescued) + "). Check your recent changes. The used "
+                            "backups were kept next to the vault as *.restored.")
+
+        def failed(msg, tb):
+            log_open_failure(msg, tb)
+            dlg.fail(friendly_error(msg))
+
+        dlg.submitted.connect(lambda mp, wp: self.run(unlock_vault, path, mp, wp, self.bridge,
+                                                      on_done=done, on_error=failed))
+        dlg.finished.connect(lambda _r: (self.w.welcome.set_selected(""),
+                                         setattr(self, "_unlock_dialog", None)))
+        dlg.open()
+
+    def create_vault(self):
+        if self._busy_elsewhere():
+            return
+        path = self._ask_new_vault_path("Create a new vault", "Personal.scaf")
+        if not path:
+            return
+        dlg = dialogs.CreateVaultDialog(self.w, path)
+
+        def submit(mp, wp):
+            if os.path.exists(path):
+                return dlg.fail(f"{os.path.basename(path)} already exists.")
+            self.run(create_vault, path, mp, wp, self.bridge,
+                     on_done=lambda res: (dlg.done(1), self.remember_vault(path),
+                                          self._enter_vault(res[0], path, res[1])),
+                     on_error=lambda msg, tb: (log_open_failure(msg, tb), dlg.fail(friendly_error(msg))))
+
+        dlg.submitted.connect(submit)
+        dlg.open()
+
+    def _enter_vault(self, manager, path, warning=""):
+        self.manager = manager
+        self.vault_path = path
+        self.network_warning = warning
+        self.folder = "/"
+        self.query = ""
+        self.snapshot = []
+        self.extra_folders = set()
+        self._peers = []
+        self._peer_busy = {}
+        self._job = None
+        self._touch()
+        ex = self.w.vault.explorer
+        ex.search.blockSignals(True)
+        ex.search.clear()
+        ex.search.blockSignals(False)
+        self.w.show_vault(os.path.basename(path))
+        self.w.vault.mesh.set_peers([], note="Press Connect to Peer to scan the local network.")
+        self._render_files()
+        self.refresh_files()
+        self.refresh_trusted()
+        self._sync_mesh_controls()
+        self.clock.start()
+        self.refresher.start()
+        self._tick()
+        if warning:
+            self.inform("Offline", warning)
+
+    # -- clone -----------------------------------------------------------------
+    def clone_vault(self):
+        if self._busy_elsewhere():
+            return
+        path = self._ask_new_vault_path("Save the cloned vault as", "Cloned.scaf")
+        if not path:
+            return
+        dlg = dialogs.ClonePeersDialog(self.w)
+        clone = {"dialog": dlg, "path": path, "manager": None, "worker": None, "busy": False}
+        self._clone = clone
+
+        def prepared(result):
+            if self._clone is not clone:            # cancelled while preparing
+                return self.run(cancel_clone, *result)
+            clone["manager"], clone["worker"] = result
+            self._clone_scan()
+
+        def failed(msg, tb):
+            print(tb, file=sys.stderr)
+            if self._clone is clone:
+                dlg.fail(friendly_error(msg))
+
+        dlg.rescanRequested.connect(self._clone_scan)
+        dlg.cloneRequested.connect(self._clone_connect)
+        dlg.rejected.connect(self._clone_cancelled)
+        dlg.open()
+        self.run(prepare_clone, path, self.bridge, on_done=prepared, on_error=failed)
+
+    def _clone_scan(self):
+        clone = self._clone
+        if not clone or not clone["worker"]:
+            return
+        clone["dialog"].set_scanning()
+
+        def done(peers):
+            if self._clone is clone:
+                for p in peers:
+                    p["subtitle"] = "Pairing mode"
+                clone["dialog"].set_peers(peers)
+
+        self.run(scan_peers, clone["worker"], ("PAIR",), on_done=done,
+                 on_error=lambda m, tb: self._clone is clone and clone["dialog"].fail(friendly_error(m)))
+
+    def _clone_connect(self, peer):
+        clone = self._clone
+        if not clone or clone["busy"]:
+            return
+        clone["busy"] = True
+        clone["dialog"].set_busy(f"Connecting to {peer['name']}… follow the PIN prompts.")
+
+        def done(result):
+            status, _elapsed = result
+            self._close_pin_dialog()
+            clone["busy"] = False
+            if self._clone is not clone:
+                return
+            temp = clone["manager"]
+            if getattr(temp, "dek", None):
+                clone["dialog"].set_busy("Vault received. Starting services…")
+                self.run(finish_clone, temp, clone["worker"], self.bridge,
+                         on_done=lambda res: self._clone_finished(clone, res),
+                         on_error=lambda m, tb: clone["dialog"].fail(friendly_error(m)))
+            else:
+                clone["dialog"].fail(CONNECT_RESULTS.get(status) or
+                                     "The clone ended without a vault: wrong PIN, cancelled, or the other "
+                                     "device is not in pairing mode. The console has details.")
+
+        def failed(msg, tb):
+            self._close_pin_dialog()
+            clone["busy"] = False
+            print(tb, file=sys.stderr)
+            if self._clone is clone:
+                clone["dialog"].fail(friendly_error(msg))
+
+        self.run(connect_peer, clone["worker"], peer, on_done=done, on_error=failed)
+
+    def _clone_finished(self, clone, result):
+        manager, warning = result
+        if self._clone is clone:
+            self._clone = None
+        clone["dialog"].done(1)
+        self.remember_vault(clone["path"])
+        self._enter_vault(manager, clone["path"], warning)
+
+    def _clone_cancelled(self):
+        clone, self._clone = self._clone, None
+        if clone and clone["manager"] is not None:
+            self.run(cancel_clone, clone["manager"], clone["worker"])
+
+    # =======================================================================
+    # Lock / exit
+    # =======================================================================
+    def lock(self, reason: str = ""):
+        if self.manager is None or self._shutting_down:
+            return
+        self._shutdown(reason=reason, close_app=False)
+
+    def shutdown_and_close(self) -> bool:
+        """MainWindow.closeEvent. True = nothing open, close now. Otherwise lock
+        the vault and stop the network off the UI thread, then close for real
+        (calling close() from inside closeEvent would be ignored by Qt)."""
+        if self._shutting_down:
+            return False
+        if self.manager is None and self._clone is None and not self._writes:
+            return True
+        self._shutdown(close_app=True)
+        return False
+
+    def _dismiss_dialogs(self):
+        """Close every open sheet: the code after each exec() sees a cancel."""
+        for dlg in self.w.findChildren(dialogs.SheetDialog):
+            if dlg.isVisible() and dlg.closable and not isinstance(dlg, dialogs.EditSessionDialog):
+                dlg.reject()
+
+    def _shutdown(self, reason="", close_app=False):
+        self._shutting_down = True
+        for timer in (self.clock, self.refresher, self.pairing_timer):
+            timer.stop()
+        manager, self.manager = self.manager, None
+        clone, self._clone = self._clone, None
+        sessions = []
+        for session, dlg in self._ghosts.values():
+            dlg.done(0)
+            sessions.append(session)
+        self._ghosts.clear()
+        self._close_pin_dialog()
+        self._dismiss_dialogs()
+        self._forget_vault_view()
+        title = "Saving and closing" if close_app else "Locking the vault"
+        busy = dialogs.BusyDialog(self.w, title, "Finishing queued vault work, then closing the vault file…")
+        busy.open()
+
+        def work(report=None):
+            # Open edit sessions: save if changed (LOCAL_EDIT through the skewer,
+            # which shreds the ghost either way) while the skewer still runs.
+            for session in sessions:
+                try:
+                    if manager is not None:
+                        save_ghost(manager, session)
+                    else:
+                        discard_ghost(session)
+                except Exception:
+                    traceback.print_exc()
+            if clone is not None:
+                cancel_clone(clone["manager"], clone["worker"])
+            if manager is not None:
+                shutdown_vault(manager)
+
+        def finish(*_):
+            self._shutting_down = False
+            busy.done(1)
+            if close_app:
+                self.w.allow_close()
+                self.w.close()
+                return
+            self._job = None
+            self.w.vault.title_bar.set_vault("", False)
+            self.w.show_welcome()
+            self.reload_vault_list()
+            if reason:
+                self.inform("Vault locked", reason)
+
+        def failed(msg, tb):
+            print(tb, file=sys.stderr)
+            finish()
+            if not close_app:
+                self.inform("Locking finished with an error", msg, danger=True)
+
+        def start():
+            if self._writes:                 # let in-flight vault tasks finish first
+                QTimer.singleShot(150, start)
+                return
+            self.run(work, on_done=finish, on_error=failed)
+
+        start()
+
+    def _forget_vault_view(self):
+        """On lock, drop everything the hidden vault page still shows: the
+        decoded preview image, file names, sizes, uuids and peer data."""
+        self.snapshot = []
+        self.extra_folders = set()
+        self._preview_key = None
+        self._peers = []
+        self._peer_busy = {}
+        ex = self.w.vault.explorer
+        ex.set_preview(None)
+        ex.set_rows([], keep_selection=False)
+        ex.set_breadcrumb("/")
+        self.w.vault.mesh.set_peers([], note="")
+        self.w.vault.mesh.set_trusted([])
+
+    def emergency_shutdown(self):
+        """aboutToQuit fallback, in case the window was destroyed without closeEvent."""
+        manager, self.manager = self.manager, None
+        if manager is not None:
+            try:
+                shutdown_vault(manager)
+            except Exception:
+                traceback.print_exc()
+
+    # =======================================================================
+    # Timers: progress pop-ups, auto-lock countdown, periodic refresh
+    # =======================================================================
+    def _tick(self):
+        if self.manager is None:
+            return
+        progress = self.manager.progress
+        if self._writes or (isinstance(progress, GuiTransferProgress) and progress.active):
+            self._touch()                    # never auto-lock in the middle of work
+        left = AUTOLOCK_SECONDS - (time.monotonic() - self._last_activity)
+        if left <= 0:
+            self.lock("The vault locked itself after 10 minutes without input.")
+            return
+        left = int(left)
+        self.w.vault.countdown_text.setText(f"Locks in {left // 60:02d}:{left % 60:02d}")
+
+    def _finish_job(self, job_id):
+        """Show the job's card once more, complete, at the moment it ends, so
+        even a job that started and ended between two polls gets its card,
+        which then lingers CARD_LINGER seconds."""
+        if self._job and self._job["id"] == job_id:
+            if self._job.get("total"):
+                self._job["done"] = self._job["total"]
+            self._poll_progress()
+            self._job = None
+
+    def _linger(self, card, state, now, finished):
+        if state is not None:
+            self._card_held[card] = (state, now)
+            return state
+        held = self._card_held.get(card)
+        if held and now - held[1] < CARD_LINGER:
+            return finished(held[0])
+        self._card_held.pop(card, None)
+        return None
+
+    def _dismiss_card(self):
+        self._card_dismissed = self._card_key
+
+    def _poll_progress(self):
+        clone = self._clone
+        if clone and clone["busy"] and clone["manager"] is not None:
+            snap = clone["manager"].progress.snapshot()
+            if snap["active"] and snap["total"]:
+                clone["dialog"].set_note(f"Receiving the vault: {human_size(snap['done'])} of "
+                                         f"{human_size(snap['total'])}")
+        manager = self.manager
+        if manager is None:
+            return
+        progress = manager.progress
+        snap = progress.snapshot() if isinstance(progress, GuiTransferProgress) else None
+        now = time.monotonic()
+        ex = self.w.vault.explorer
+
+        ingest = None    # (key, header, title, fraction, left, right)
+        job = self._job
+        encrypting = snap and snap["direction"] == "Encrypting" and snap["active"]
+        if encrypting:
+            total, done = snap["total"], snap["done"]
+            rate = done / max(1e-3, now - snap["started_at"])
+            eta = (total - done) / rate if snap["active"] and rate > 0 else None
+            files = job.get("files") if job and job["kind"] == "folder" else None
+            left = f"{human_size(min(done, total))} of {human_size(total)}" + (f" · {files} files" if files else "")
+            title = snap["filename"] if snap["active"] else f"{snap['filename']}: writing the map"
+            ingest = (("enc", snap["sequence"]), "Ingesting folder", title,
+                      min(1.0, done / total) if total else 1.0, left, fmt_eta(eta))
+        elif job:
+            frac = min(1.0, job["done"] / job["total"]) if job.get("total") else None
+            if job["kind"] == "export":
+                ingest = (("job", job["id"]), "Exporting", job["title"], frac,
+                          f"{job['done']} of {job['total']} files", "")
+            elif job["kind"] == "folder":
+                started = snap and snap["sequence"] > job.get("seq0", 0)
+                ingest = (("job", job["id"]), "Ingesting folder", job["title"], 1.0 if started else None,
+                          "Writing the map and ledger…" if started else f"Reading {job['files']} files…", "")
+            else:
+                ingest = (("job", job["id"]), "Ingesting files", job["title"], frac,
+                          f"{job['done']} of {job['total']} files", "")
+
+        mesh = None
+        if snap and snap["direction"] in ("Downloading", "Uploading") and snap["active"]:
+            total, done = snap["total"], snap["done"]
+            end = now if snap["active"] else snap["ended_at"]
+            rate = done / max(1e-3, end - snap["started_at"])
+            eta = (total - done) / rate if snap["active"] and rate > 0 else None
+            header = "Incoming from peer" if snap["direction"] == "Downloading" else "Sending to peer"
+            name = os.path.basename(snap["filename"].rstrip("/")) or snap["filename"]
+            mesh = (header, name, min(1.0, done / total) if total else 1.0, f"{human_size(rate)}/s", fmt_eta(eta))
+
+        # A finished card stays CARD_LINGER seconds, full, then goes.
+        ingest = self._linger("ingest", ingest, now, lambda s: s[:3] + (1.0,) + s[4:5] + ("Done",))
+        mesh = self._linger("mesh", mesh, now, lambda s: s[:2] + (1.0,) + s[3:4] + ("Done",))
+        if ingest and ingest[0] != self._card_dismissed:
+            self._card_key = ingest[0]
+            ex.ingest_card.set_state(*ingest[1:])
+            ex.ingest_card.show()
+        else:
+            ex.ingest_card.hide()
+        if mesh:
+            ex.mesh_card.set_state(*mesh)
+            ex.mesh_card.show()
+        else:
+            ex.mesh_card.hide()
+        # isHidden(), not isVisible(): a child of the hidden overlay is never "visible".
+        ex.cards.setVisible(not ex.ingest_card.isHidden() or not ex.mesh_card.isHidden())
+
+    def _periodic_refresh(self):
+        if self.manager is None or not self.w.vault_visible():
+            return
+        if self.w.current_tab() == "Home":
+            self.refresh_files()
+        else:
+            self.refresh_trusted()
+        self._update_status()
+
+    # =======================================================================
+    # Files: listing, navigation, preview
+    # =======================================================================
+    def refresh_files(self):
+        manager = self.manager
+        if manager is None or self._snapshot_busy:
+            return
+        self._snapshot_busy = True
+
+        def done(files):
+            self._snapshot_busy = False
+            if self._live(manager) and files != self.snapshot:
+                self.snapshot = files
+                self._render_files()
+
+        def failed(msg, tb):
+            self._snapshot_busy = False
+            print(tb, file=sys.stderr)
+
+        self.vault_task(snapshot_files, manager, on_done=done, on_error=failed)
+
+    def _render_files(self):
+        rows = folder_rows(self.snapshot, self.folder, self.query, self.extra_folders)
+        ex = self.w.vault.explorer
+        ex.set_breadcrumb(self.folder)
+        ex.set_rows(rows)
+        self._update_status()
+
+    def navigate(self, folder: str):
+        self.folder = folder if folder.endswith("/") else folder + "/"
+        self.query = ""
+        ex = self.w.vault.explorer
+        ex.search.blockSignals(True)
+        ex.search.clear()
+        ex.search.blockSignals(False)
+        ex.list.clearSelection()
+        self._render_files()
+
+    def activate(self, payload: dict):
+        if payload["kind"] == "folder":
+            self.navigate(payload["path"])
+        else:
+            self._open_file(payload)
+
+    def _search(self, text: str):
+        self.query = text
+        self._render_files()
+
+    def _selection(self):
+        return self.w.vault.explorer.selected_payloads()
+
+    def _selection_changed(self):
+        self._update_status()
+        self.preview_debounce.start()
+
+    def _update_status(self):
+        if self.manager is None:
+            return
+        v = self.w.vault
+        if self.w.current_tab() == "Mesh":
+            n = len(self._peers)
+            left = [f"{n} peer{'s' if n != 1 else ''} in range" if self._peers else "No scan yet"]
+        else:
+            rows = v.explorer.list.topLevelItemCount()
+            left = [f"{rows} item{'s' if rows != 1 else ''}"]
+            sel = self._selection()
+            if sel:
+                left.append(f"{len(sel)} selected, {human_size(sum(p.get('size', 0) for p in sel))}")
+            text, until = self._notice
+            if text and time.monotonic() < until:
+                left.append(text)
+        worker = getattr(self.manager, "worker", None)
+        trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
+        right = ["!Offline: the network did not start"] if self.network_warning else []
+        right += [f"Auto-Sync: {'Running' if self._auto_sync_on() else 'Paused'}",
+                  f"Pairing Mode: {'On' if worker and worker.pairing_mode else 'Off'}",
+                  f"{trusted} trusted device{'s' if trusted != 1 else ''}"]
+        v.status.set_left(left)
+        v.status.set_right(right)
+
+    def notify(self, text: str, seconds: float = 8.0):
+        """A short result message that survives the file-list refresh that
+        usually follows it (a plain set_left() would be overwritten)."""
+        self._notice = (text, time.monotonic() + seconds)
+        self._update_status()
+        QTimer.singleShot(int(seconds * 1000) + 50, self._update_status)
+
+    def _update_preview(self):
+        ex = self.w.vault.explorer
+        sel = self._selection()
+        self._preview_key = None
+        if len(sel) != 1:
+            ex.set_preview(None)
+            return
+        p = sel[0]
+        if p["kind"] == "folder":
+            ex.set_preview({"name": p["name"], "rows": [
+                ("Files", str(p["files"]), None),
+                ("Size", human_size(p["size"]), None),
+                ("Modified", fmt_time(p["latest"]) or "-", None),
+                ("Path", p["path"], None),
+            ]})
+            return
+        label, dot = SYNC_VIEW.get(p["state"], ("Unknown", "dot_pending.svg"))
+        ex.set_preview({"name": p["name"], "rows": [
+            ("Size", human_size(p["size"]), None),
+            ("Modified", fmt_time(p["v_ts"]), None),
+            ("Sync", label, dot),
+            ("UUID", fmt_uuid(p["uuid"]), None),
+        ]})
+        manager = self.manager
+        ext = os.path.splitext(p["name"])[1].lower()
+        if manager is None or ext not in IMAGE_EXTS or p["size"] > IMAGE_PREVIEW_LIMIT:
+            return
+        key = (p["uuid"], p["v_ts"])
+        self._preview_key = key
+
+        def show(data):
+            try:
+                if self._preview_key == key and self._live(manager):
+                    pixmap = QPixmap()
+                    if pixmap.loadFromData(data):          # bytearray, no extra copy
+                        ex.set_thumbnail(pixmap)     # keeps only a 266x168 scaled copy
+            finally:
+                wipe(data)
+
+        self.vault_task(load_preview, manager, p["uuid"], p["v_ts"], on_done=show,
+                        on_error=lambda m, tb: print(tb, file=sys.stderr))
+
+    def _tab_changed(self, name: str):
+        if self.manager is None:
+            return
+        if name == "Mesh":
+            self._sync_mesh_controls()
+            self.refresh_trusted()
+        else:
+            self.refresh_files()
+        self._update_status()
+
+    # =======================================================================
+    # Files: ingest (drag and drop, ribbon, context menu)
+    # =======================================================================
+    def pick_files(self):
+        if self.manager is None:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self.w, "Ingest files into " + self.folder)
+        if paths:
+            self.ingest_paths(paths)
+
+    def pick_folder(self):
+        if self.manager is None:
+            return
+        path = QFileDialog.getExistingDirectory(self.w, "Ingest a folder into " + self.folder)
+        if path:
+            self.ingest_paths([path])
+
+    def ingest_paths(self, paths):
+        manager = self.manager
+        if manager is None or self._shutting_down or not paths:
+            return
+        if self.w.current_tab() != "Home":
+            self.w.vault.tabs["Home"].setChecked(True)
+        folder = self.folder
+        self.vault_task(plan_ingest, manager, list(paths), folder,
+                        on_done=lambda items: self._confirm_ingest(manager, items))
+
+    def _confirm_ingest(self, manager, items):
+        if not self._live(manager):
+            return
+        usable = [i for i in items if (i["kind"] == "file" and not i["too_long"]) or
+                  (i["kind"] == "folder" and i["files"])]
+        too_long = sum(1 for i in items if i["kind"] == "file" and i["too_long"]) + \
+            sum(i["too_long"] for i in items if i["kind"] == "folder")
+        limit = VaultDatabase.MAX_PATH_BYTES
+        if not usable:
+            return self.inform("Nothing to ingest", f"Every path would exceed the {limit}-byte limit."
+                               if too_long else "The dropped folders have no files.")
+        clashes = [i["target"] for i in usable if i["kind"] == "file" and i["clash"]]
+        for i in usable:
+            if i["kind"] == "folder":
+                clashes += i["clashes"]
+        note = f"\n\n{too_long} path(s) are over the {limit}-byte limit and are skipped." if too_long else ""
+        keep_both = False
+        if clashes:
+            dlg = dialogs.ChoiceDialog(
+                self.w, "Already in the vault",
+                f"{len(clashes)} of these already exist here, for example {clashes[0]}.\n\n"
+                f"Overwrite them as new versions, or keep both (the new copies get a ' (1)' suffix)?{note}",
+                [(None, "Cancel", "secondary"), ("keep", "Keep both", "secondary"),
+                 ("overwrite", "Overwrite", "primary")])
+            dlg.exec()
+            if dlg.choice is None:
+                return
+            keep_both = dlg.choice == "keep"
+        elif too_long and not self.confirm("Some paths are too long", f"{note.strip()} Ingest the rest?", "Ingest"):
+            return
+        if not self._live(manager):                 # locked while the question was open
+            return
+        self._start_ingest(manager, usable, keep_both)
+
+    def _start_ingest(self, manager, items, keep_both):
+        job_id = time.monotonic()
+        files = [i for i in items if i["kind"] == "file"]
+        first = (files or items)[0]
+        progress = manager.progress
+        self._job = {"id": job_id, "kind": "files" if files else "folder", "title": first["name"],
+                     "done": 0, "total": len(files), "files": first.get("files"),
+                     "seq0": progress.sequence if isinstance(progress, GuiTransferProgress) else 0}
+        self._card_dismissed = None
+
+        def on_progress(info):
+            if self._job and self._job["id"] == job_id:
+                self._job.update(info)
+
+        def done(summary):
+            self._finish_job(job_id)
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            rate = summary["bytes"] / (1024 * 1024) / summary["elapsed"] if summary["elapsed"] else 0.0
+            self.w.vault.status.set_left([f"Ingested {summary['total']} file(s) in {summary['elapsed']:.2f} s "
+                                          f"({rate:.1f} MB/s), {summary['added']} new"])
+            if summary["failed"]:
+                self.inform("Ingest finished with errors", f"{summary['failed']} file(s) could not be added. "
+                            "The console has the details.", danger=True)
+
+        def failed(msg, tb):
+            self._job = None
+            self._task_failed(msg, tb)
+
+        self.vault_task(run_ingest, manager, items, keep_both, on_done=done, on_error=failed,
+                        on_progress=on_progress)
+
+    # =======================================================================
+    # Files: new folder, open, export, delete, rename, properties, sync policy
+    # =======================================================================
+    def new_folder(self):
+        if self.manager is None:
+            return
+        dlg = dialogs.TextInputDialog(self.w, "New Folder", "A vault folder exists once a file is in it. "
+                                      "Drop files into it after creating it.", "Folder name", "New folder",
+                                      ok_text="Create")
+        if not dlg.exec() or self.manager is None:
+            return
+        name = dlg.value().replace("\\", "/").strip("/")
+        if not name:
+            return
+        path = self.folder + name + "/"
+        if not cli.fits_path_limit(path + "x"):
+            return self.inform("New Folder", f"That path is longer than {VaultDatabase.MAX_PATH_BYTES} bytes.",
+                               danger=True)
+        path = VaultDatabase._normalize_paths(path + "x")[0][:-1]
+        self.extra_folders.add(path)
+        self.navigate(path)
+
+    def open_selected(self):
+        sel = self._selection()
+        if len(sel) == 1:
+            self.activate(sel[0])
+
+    def _open_file(self, payload):
+        manager = self.manager
+        if manager is None:
+            return
+
+        def opened(session):
+            if not self._live(manager):              # locked while decrypting: shred it now
+                return self.run(discard_ghost, session)
+            dlg = dialogs.EditSessionDialog(self.w, session["name"])
+            key = id(session)
+            self._ghosts[key] = (session, dlg)
+
+            def save():
+                self._ghosts.pop(key, None)
+                self.vault_task(save_ghost, manager, session, on_done=lambda changed: self._live(manager) and (
+                    self.refresh_files(), self.w.vault.status.set_left(
+                        [f"Saved {session['name']} as a new version" if changed else
+                         f"{session['name']} was not changed"])))
+
+            def discard():
+                self._ghosts.pop(key, None)
+                self.run(discard_ghost, session)
+
+            dlg.saveRequested.connect(save)
+            dlg.discardRequested.connect(discard)
+            dlg.show()
+
+        self.vault_task(open_ghost, manager, payload["uuid"], payload["v_ts"], on_done=opened)
+
+    def _files_under(self, payloads):
+        """(uuid, v_ts, vault path, path relative to the current folder) for the
+        selected files and every file inside the selected folders."""
+        out, seen = [], set()
+        for p in payloads:
+            if p["kind"] == "file":
+                candidates = [f for f in self.snapshot if f["uuid"] == p["uuid"]]
+            else:
+                candidates = [f for f in self.snapshot if f["path"].startswith(p["path"])]
+            for f in candidates:
+                if f["uuid"] not in seen:
+                    seen.add(f["uuid"])
+                    rel = f["path"][len(self.folder):] if f["path"].startswith(self.folder) else f["path"].lstrip("/")
+                    out.append((f["uuid"], f["v_ts"], f["path"], rel))
+        return out
+
+    def export_selected(self):
+        manager = self.manager
+        sel = self._selection()
+        if manager is None or not sel:
+            return
+        entries = self._files_under(sel)
+        if not entries:
+            return self.inform("Export", "There are no files in that selection.")
+        dest = QFileDialog.getExistingDirectory(self.w, "Export to")
+        if not dest or not self._live(manager):
+            return
+        job_id = time.monotonic()
+        self._job = {"id": job_id, "kind": "export", "title": os.path.basename(entries[0][3]),
+                     "done": 0, "total": len(entries)}
+        self._card_dismissed = None
+
+        def on_progress(info):
+            if self._job and self._job["id"] == job_id:
+                self._job.update(info)
+
+        def done(written):
+            self._finish_job(job_id)
+            if self._live(manager):
+                self.w.vault.status.set_left([f"Exported {len(written)} file(s) to {dest}"])
+
+        def failed(msg, tb):
+            self._job = None
+            self._task_failed(msg, tb)
+
+        self.vault_task(run_export, manager, [(u, t, rel) for u, t, _p, rel in entries], dest,
+                        on_done=done, on_error=failed, on_progress=on_progress)
+
+    def delete_selected(self):
+        manager = self.manager
+        sel = self._selection()
+        if manager is None or not sel:
+            return
+        empty = [p["path"] for p in sel if p["kind"] == "folder" and p["files"] == 0]
+        entries = [(u, t, path) for u, t, path, _rel in self._files_under(sel)]
+        if entries:
+            sample = "\n".join(path for _u, _t, path in entries[:6])
+            more = f"\n… and {len(entries) - 6} more" if len(entries) > 6 else ""
+            if not self.confirm("Move to Recycle Bin", f"{len(entries)} file(s) will be deleted. The delete "
+                                f"also reaches your synced devices.\n\n{sample}{more}", "Delete", danger=True):
+                return
+        for path in empty:
+            self.extra_folders = {f for f in self.extra_folders if not f.startswith(path)}
+        if not entries:
+            return self._render_files()
+        if not self._live(manager):
+            return
+
+        def done(result):
+            ok, failed = result
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.w.vault.status.set_left([f"Deleted {ok} file(s)"])
+            if failed:
+                self.inform("Delete finished with errors", f"{failed} file(s) could not be deleted. "
+                            "The console has the details.", danger=True)
+
+        self.vault_task(run_delete, manager, entries, on_done=done)
+
+    def rename_selected(self):
+        manager = self.manager
+        sel = self._selection()
+        if manager is None:
+            return
+        if len(sel) != 1:
+            return self.notify("Select one file or folder to rename")
+        p = sel[0]
+        parent = p["path"].rstrip("/").rsplit("/", 1)[0] + "/"
+        limit = VaultDatabase.MAX_PATH_BYTES
+        if p["kind"] == "file":
+            dlg = dialogs.TextInputDialog(self.w, "Rename", "A name containing '/' moves the file; start it "
+                                          "with '/' for a path from the vault root.", "New name", p["name"],
+                                          ok_text="Rename", select_stem=True)
+            if not dlg.exec() or not self._live(manager):
+                return
+            value = dlg.value().replace("\\", "/")
+            new_path = value if value.startswith("/") else parent + value
+            if not cli.fits_path_limit(new_path):
+                return self.inform("Rename", f"That path is longer than {limit} bytes.", danger=True)
+            new_path = VaultDatabase._normalize_paths(new_path)[0]
+            if new_path == p["path"]:
+                return
+            self.vault_task(run_rename_file, manager, p["uuid"], p["v_ts"], new_path,
+                            on_done=lambda final: self._live(manager) and (
+                                self.refresh_files(),
+                                self.notify(f"Renamed to {final}" if final else "Rename failed (see the console)")))
+            return
+
+        dlg = dialogs.TextInputDialog(self.w, "Rename folder", "Every file in the folder is renamed. Start "
+                                      "with '/' to move the folder elsewhere in the vault.", "New name",
+                                      p["name"], ok_text="Rename")
+        if not dlg.exec() or not self._live(manager):
+            return
+        raw = dlg.value().replace("\\", "/")
+        value = raw.strip("/")
+        new_dir = ("/" + value + "/") if raw.startswith("/") else (parent + value + "/")
+        old_dir = p["path"]
+        if new_dir == old_dir:
+            return
+        if new_dir.startswith(old_dir):
+            return self.inform("Rename folder", "A folder cannot be moved inside itself.", danger=True)
+        if p["files"] == 0:                         # a UI-only folder: nothing in the vault to rename
+            self.extra_folders = {new_dir + f[len(old_dir):] if f.startswith(old_dir) else f
+                                  for f in self.extra_folders}
+            return self._render_files()
+
+        def planned(info):
+            if not self._live(manager):
+                return
+            if info["too_long"]:
+                return self.inform("Rename folder", f"{info['too_long']} path(s) would exceed {limit} bytes. "
+                                   "Nothing was renamed.", danger=True)
+            if info["clashes"] and not self.confirm(
+                    "Names already taken", f"{info['clashes']} name(s) already exist in {new_dir}; those get "
+                    "a ' (1)' suffix. Rename anyway?", "Rename"):
+                return
+            if not self._live(manager):
+                return
+            self.vault_task(run_rename_folder, manager, info["plan"],
+                            on_done=lambda n: self._live(manager) and (
+                                self.refresh_files(), self.notify(f"Renamed {n} file(s): {old_dir} -> {new_dir}")))
+
+        self.vault_task(plan_rename_folder, manager, old_dir, new_dir, on_done=planned)
+
+    # -- vault maintenance (File menu / Organize group) ------------------------
+    def change_password(self):
+        manager = self.manager
+        if manager is None:
+            return
+        dlg = dialogs.ChangePasswordDialog(self.w, os.path.basename(self.vault_path))
+
+        def submit(old_mp, old_wp, new_mp, new_wp):
+            if not self._live(manager):
+                return dlg.done(0)
+            self.vault_task(run_change_password, manager, old_mp, old_wp, new_mp, new_wp,
+                            on_done=lambda _ok: (dlg.done(1), self.notify("Vault password changed"),
+                                                 self.inform("Password changed", "Use the new master password "
+                                                             "and PIN the next time you open this vault.")),
+                            on_error=lambda msg, tb: (print(tb, file=sys.stderr), dlg.fail(msg)))
+
+        dlg.submitted.connect(submit)
+        dlg.open()
+
+    def defragment(self):
+        manager = self.manager
+        if manager is None:
+            return
+
+        def ask(deleted):
+            if not self._live(manager):
+                return
+            gone = (f"{len(deleted)} deleted file(s) and every older version are removed for good: they "
+                    "can no longer be restored." if deleted else
+                    "Older versions of files are removed for good.")
+            if not self.confirm("Defragment vault", "Rewrites the vault without the space taken by deleted "
+                                "files and old versions. " + gone + " Large vaults take a while; keep MonoLog "
+                                "open until it finishes.", "Defragment", danger=bool(deleted)):
+                return
+            self.notify("Defragmenting…", 600)
+            self.vault_task(run_defragment, manager, on_done=done,
+                            on_error=lambda msg, tb: (print(tb, file=sys.stderr), self.notify(""),
+                                                      self.inform("Defragment vault", friendly_error(msg),
+                                                                  danger=True)))
+
+        def done(sizes):
+            before, after = sizes
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.notify(f"Defragmented: {human_size(before)} -> {human_size(after)}")
+
+        self.vault_task(list_deleted, manager, on_done=ask)
+
+    def restore_deleted(self):
+        manager = self.manager
+        if manager is None:
+            return
+
+        def show(items):
+            if not self._live(manager):
+                return
+            dlg = dialogs.RestoreDeletedDialog(self.w, items, human_size, fmt_time)
+            if not dlg.exec() or not self._live(manager):
+                return
+            chosen = dlg.selected()
+            if chosen:
+                self.vault_task(run_restore, manager, chosen, on_done=restored)
+
+        def restored(result):
+            ok, failed = result
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.notify(f"Restored {ok} file(s)")
+            if failed:
+                self.inform("Restore finished with errors", f"{failed} file(s) could not be restored; their "
+                            "data may have been removed by a defragment. The console has details.", danger=True)
+
+        self.vault_task(list_deleted, manager, on_done=show)
+
+    def show_properties(self):
+        sel = self._selection()
+        if len(sel) != 1:
+            return
+        p = sel[0]
+        if p["kind"] == "folder":
+            rows = [("Path", p["path"]), ("Files", p["files"]),
+                    ("Size", f"{human_size(p['size'])} ({p['size']:,} bytes)"),
+                    ("Last change", fmt_time(p["latest"]) or "-")]
+        else:
+            label, _dot = SYNC_VIEW.get(p["state"], ("Unknown", ""))
+            rows = [("Path", p["path"]), ("Size", f"{human_size(p['size'])} ({p['size']:,} bytes)"),
+                    ("Version", f"{fmt_time(p['v_ts'])} (v_ts {p['v_ts']})"),
+                    ("Sync", f"{label} (sync_state {p['state']})"), ("UUID", fmt_uuid(p["uuid"]))]
+        dialogs.PropertiesDialog(self.w, p["name"], rows).exec()
+
+    def set_sync_policy(self, local_only: bool):
+        manager = self.manager
+        files = [p for p in self._files_under(self._selection())]
+        if manager is None or not files:
+            return
+        states = {f["uuid"]: f["state"] for f in self.snapshot}
+        if local_only:
+            targets = [u for u, _t, _p, _r in files if states.get(u) != VaultDatabase.SYNC_LOCAL]
+            if not targets:
+                return self.inform("Keep on this device only", "Those files are already local only.")
+            if not self.confirm("Keep on this device only", f"{len(targets)} file(s) stop syncing. Peers keep "
+                                "the copies they already have.", "Keep local"):
+                return
+        else:
+            targets = [u for u, _t, _p, _r in files if states.get(u) != VaultDatabase.SYNC_FULL]
+            if not targets:
+                return self.inform("Sync with peers again", "Those files are already in sync.")
+            rejoin = sum(1 for u in targets if states.get(u) == VaultDatabase.SYNC_LOCAL)
+            note = (f"\n\n{rejoin} local-only file(s) rejoin as new files named '… (Conflicted Copy)', so they "
+                    "cannot overwrite what peers changed meanwhile.") if rejoin else ""
+            if not self.confirm("Sync with peers again", f"{len(targets)} file(s) go back into sync.{note}",
+                                "Sync again"):
+                return
+        if not self._live(manager):
+            return
+        self.vault_task(run_sync_policy, manager, targets, local_only,
+                        on_done=lambda n: self._live(manager) and (
+                            self.refresh_files(), self.w.vault.status.set_left(
+                                [f"Sync policy updated for {n} file(s)"])))
+
+    # =======================================================================
+    # Mesh tab
+    # =======================================================================
+    def _worker(self):
+        return getattr(self.manager, "worker", None) if self.manager is not None else None
+
+    def _auto_sync_on(self) -> bool:
+        daemon = getattr(self.manager, "sync_daemon", None) if self.manager is not None else None
+        return bool(daemon and daemon.is_running)
+
+    def _sync_mesh_controls(self):
+        worker = self._worker()
+        ribbon = self.w.vault.mesh_ribbon
+        ribbon.set_state(self._auto_sync_on(), bool(worker and worker.pairing_mode))
+        has_daemon = bool(getattr(self.manager, "sync_daemon", None)) if self.manager is not None else False
+        ribbon.auto_sync.setEnabled(has_daemon)
+        ribbon.beacon.setEnabled(bool(worker and worker.is_running))
+        ribbon.connect.setEnabled(bool(worker and worker.is_running) and not self._scanning)
+
+    def _toggle_auto_sync(self, on: bool):
+        daemon = getattr(self.manager, "sync_daemon", None) if self.manager is not None else None
+        if daemon:
+            daemon.start() if on else daemon.stop()
+        self._sync_mesh_controls()
+        self._update_status()
+
+    def _set_beacon(self, on: bool):
+        worker = self._worker()
+        if worker is None or bool(worker.pairing_mode) == on:
+            return self._sync_mesh_controls()
+        self.w.vault.mesh_ribbon.beacon.setEnabled(False)
+
+        def done(state):
+            self.pairing_timer.start() if state else self.pairing_timer.stop()
+            self._sync_mesh_controls()
+            self._update_status()
+
+        self.run(set_pairing_mode, worker, on, on_done=done,
+                 on_error=lambda m, tb: (self._sync_mesh_controls(), self._task_failed(m, tb)))
+
+    def scan_peers(self):
+        worker = self._worker()
+        if worker is None or self._scanning:
+            return
+        self._scanning = True
+        self._sync_mesh_controls()
+        self._render_peers(note="Scanning the local network (about 10 s)…")
+        manager = self.manager
+
+        def done(peers):
+            self._scanning = False
+            if not self._live(manager):
+                return
+            self._peers = peers
+            self._render_peers(note="" if peers else "No trusted device and no device in pairing mode was found.")
+            self._sync_mesh_controls()
+            self._update_status()
+
+        def failed(msg, tb):
+            self._scanning = False
+            self._render_peers()
+            self._sync_mesh_controls()
+            self._task_failed(msg, tb)
+
+        self.run(scan_peers, worker, on_done=done, on_error=failed)
+
+    def _render_peers(self, note: str = ""):
+        rows = []
+        for peer in self._peers:
+            row = dict(peer)
+            if peer["compromised"]:
+                row.update(subtitle="Compromised: connecting wipes its vault", action="sync",
+                           action_label="Connect")
+            elif peer["trusted"] and peer["paused"]:
+                row.update(subtitle="Trusted", state="Paused", dot="dot_pending.svg")
+            elif peer["trusted"]:
+                row.update(subtitle="Trusted", action="sync", action_label="Sync")
+            else:
+                row.update(subtitle="Not yet trusted (pairing mode)", action="pair", action_label="Pair")
+            if peer["hash"] in self._peer_busy:
+                row["busy"] = self._peer_busy[peer["hash"]]
+            rows.append(row)
+        self.w.vault.mesh.set_peers(rows, note=note)
+
+    def peer_action(self, peer):
+        worker = self._worker()
+        if worker is None or peer["hash"] in self._peer_busy:
+            return
+        manager = self.manager
+        self._peer_busy[peer["hash"]] = "Pairing…" if peer.get("action") == "pair" else "Syncing…"
+        self._render_peers()
+
+        def done(result, retried=False):
+            status, elapsed = result
+            self._close_pin_dialog()
+            self._peer_busy.pop(peer["hash"], None)
+            if status == "SELF_WIPED":
+                self.inform("Vault wiped", CONNECT_RESULTS["SELF_WIPED"], danger=True)
+                return self.lock() if self._live(manager) else None
+            if not self._live(manager):
+                return
+            if status == "UNPAIRED_BY_PEER" and not retried and self.confirm(
+                    "Removed by the other device", f"{peer['name']} no longer trusts this device. Pair again now?",
+                    "Pair again") and self._live(manager):
+                self._peer_busy[peer["hash"]] = "Pairing…"
+                self._render_peers()
+                return self.run(connect_peer, worker, peer, on_done=lambda r: done(r, retried=True),
+                                on_error=failed)
+            self._render_peers()
+            self.refresh_trusted()
+            self.refresh_files()
+            if status in ("SYNC_OK", "PAIRED_OK"):
+                self.w.vault.status.set_left([f"{CONNECT_RESULTS[status]} with {peer['name']} in {elapsed:.2f} s"])
+            elif status is None:
+                self.inform("Connection failed", f"Could not finish with {peer['name']}. The console has the "
+                            "details (a wrong PIN ends the pairing).", danger=True)
+            elif status != "UNPAIRED_BY_PEER":
+                self.inform("Mesh", CONNECT_RESULTS.get(status, str(status)))
+
+        def failed(msg, tb):
+            self._close_pin_dialog()
+            self._peer_busy.pop(peer["hash"], None)
+            self._render_peers()
+            self._task_failed(msg, tb)
+
+        self.run(connect_peer, worker, peer, on_done=done, on_error=failed)
+
+    def refresh_trusted(self):
+        worker = self._worker()
+        devices = []
+        if worker is not None:
+            for p in worker.peers.get_vault_peers(worker.vault_id):
+                paused = p.get("is_paused") == 1
+                last = int(p.get("last_seen") or 0)
+                devices.append({
+                    "hash": p["ml_dsa_hash"],
+                    "name": p.get("nickname") or p.get("device_name") or "Unknown",
+                    "type": p.get("device_type") or "Unknown OS",
+                    "fingerprint": fingerprint(p["ml_dsa_hash"]),
+                    "state": "Paused" if paused else "Active",
+                    "dot": "dot_pending.svg" if paused else "dot_synced.svg",
+                    "last_sync": fmt_time(last) if last else "Never",
+                    "paused": paused,
+                })
+            # get_vault_peers() hides compromised devices; list this vault's ones
+            # so the flag can be removed (CLI trusted-devices option 5).
+            listed = {d["hash"] for d in devices}
+            for p in worker.peers.get_all_peers():
+                h = p["ml_dsa_hash"]
+                if p.get("vault_id") != worker.vault_id or h in listed or not worker.peers.check_if_compromised(h):
+                    continue
+                listed.add(h)
+                last = int(p.get("last_seen") or 0)
+                devices.append({
+                    "hash": h, "name": p.get("nickname") or p.get("device_name") or "Unknown",
+                    "type": p.get("device_type") or "Unknown OS", "fingerprint": fingerprint(h),
+                    "state": "Compromised", "dot": "dot_pending.svg",
+                    "last_sync": fmt_time(last) if last else "Never", "paused": False, "compromised": True,
+                })
+        self.w.vault.mesh.set_trusted(devices)
+        return devices
+
+    def show_trusted(self):
+        """Ribbon 'Trusted Devices': re-read the device database and say what is there."""
+        if self._worker() is None:
+            return self.inform("Trusted Devices", "The network is not running, so there is no device list.")
+        devices = self.refresh_trusted()
+        bad = sum(1 for d in devices if d.get("compromised"))
+        paused = sum(1 for d in devices if d["paused"])
+        self.w.vault.status.set_left([f"{len(devices) - bad} trusted device(s), {paused} paused"
+                                      + (f", {bad} marked compromised" if bad else "")])
+
+    def trusted_action(self, action: str, device: dict):
+        """Trusted-devices database edits (not vault mutations), as the CLI's
+        manage_trusted_devices_menu makes them."""
+        worker = self._worker()
+        if worker is None:
+            return
+        vault_id = worker.vault_id
+        name = device["name"]
+        if action == "rename":
+            dlg = dialogs.TextInputDialog(self.w, "Set nickname", "Only this vault's device list changes.",
+                                          "Nickname", name, ok_text="Save")
+            if dlg.exec() and self._worker() is worker:
+                worker.peers.set_nickname(device["hash"], vault_id, dlg.value())
+        elif action == "pause":
+            worker.peers.set_pause_state(device["hash"], vault_id, not device["paused"])
+        elif action == "revoke":
+            if self.confirm("Revoke device", f"Unpair {name}? It stops syncing with this vault until you pair "
+                            "again.", "Revoke", danger=True) and self._worker() is worker:
+                worker.peers.remove_peer(device["hash"], vault_id)
+        elif action == "disarm":
+            if self.confirm("Remove compromised flag", f"{name} will no longer self-destruct when it connects. "
+                            "Pair it again to sync.", "Disarm") and self._worker() is worker:
+                worker.peers.remove_compromise_flag(device["hash"])
+        elif action == "wipe":
+            if self.confirm("Mark as compromised",
+                            f"The next time {name} connects, its copy of the vault self-destructs. This cannot be "
+                            "undone on that device.", "Arm wipe", danger=True) and self._worker() is worker:
+                worker.peers.mark_device_compromised(device["hash"])
+        self.refresh_trusted()
+        self._update_status()
+
+    def show_ledger(self):
+        manager = self.manager
+        if manager is None:
+            return
+
+        def show(rows):
+            if self._live(manager):
+                dialogs.TableDialog(
+                    self.w, "Sync Ledger", "The compacted state vector this vault exchanges with peers. "
+                    "Local-only files are never sent.",
+                    ["File", "Last action", "Data", "Metadata", "Deleted", "Sharing", "UUID"], rows,
+                    widths=[280, 90, 130, 130, 60, 90], dot_column=5).exec()
+
+        self.vault_task(read_ledger, manager, on_done=show)
+
+    # =======================================================================
+    # NetworkWorker callbacks (arrive from network threads via the bridge)
+    # =======================================================================
+    def _prompt_parent(self):
+        """Parent for prompts that arrive from network threads. A child of the
+        main window would be blocked, and hidden, behind whatever modal sheet
+        is up (e.g. Clone from Peer); a child of that sheet stacks above it."""
+        modal = QApplication.activeModalWidget()
+        return modal if modal is not None and modal.isVisible() else self.w
+
+    def _on_pin_requested(self, peer_name: str, pending):
+        dlg = dialogs.PinEntryDialog(self._prompt_parent(), peer_name)
+        accepted = dlg.exec()
+        pending.answer(dlg.value() if accepted else None)   # None -> bridge sends a PIN that fails
+        QTimer.singleShot(1500, self.refresh_trusted)
+
+    def _on_pin_displayed(self, peer_name: str, pin: str):
+        self._close_pin_dialog()
+        self._pin_dialog = dialogs.PinDisplayDialog(self._prompt_parent(), peer_name, pin)
+        self._pin_dialog.show()
+        self._pin_dialog.raise_()
+        self._pin_dialog.activateWindow()
+        QTimer.singleShot(65_000, self._close_pin_dialog)
+        QTimer.singleShot(5000, self.refresh_trusted)
+
+    def _close_pin_dialog(self):
+        if self._pin_dialog is not None:
+            self._pin_dialog.done(0)
+            self._pin_dialog = None
+
+    def _on_creds_requested(self, pending):
+        self._close_pin_dialog()
+        dlg = dialogs.NewVaultCredsDialog(self._prompt_parent())
+        pending.answer(dlg.values() if dlg.exec() else None)

@@ -1,0 +1,2 @@
+step,size_bytes,size,expected,received,checkpoints,session_to_first_s,first_to_last_s,session_to_complete_s,files_per_s,mib_per_s,vacuum_s,vacuum_overlapped_next_session
+1,2097152,2MB,500,500,17,7.0502,69.4086,76.4589,6.5395,13.0789,0.2199,False

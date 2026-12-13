@@ -1,0 +1,2 @@
+step,size_bytes,size,files,ingest_mode,staging,ingest_s,ingest_files_per_s,ingest_mib_per_s,ingest_mean_ms,ingest_p95_ms,raw_bytes,vault_growth_bytes,overhead_bytes,overhead_per_file,inflation_pct,sync_status,sync_s,sync_files_per_s,sync_mib_per_s,delete_sync_s,vacuum_s
+1,131072,128KB,500,batch,hardlink,0.5340,936.3810,117.0476,1.0679,,65536000,65632528,96528,193.0560,0.1473,SYNC_OK,16.3559,30.5700,3.8213,15.1576,0.0222

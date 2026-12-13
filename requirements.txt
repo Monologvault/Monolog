@@ -1,0 +1,12 @@
+# Runtime dependencies, pinned to the versions the preview build was tested with.
+# liboqs-python 0.15 needs the native liboqs 0.15 library (see README).
+liboqs-python==0.15.0
+cryptography==50.0.2
+portalocker==3.2.0
+msgpack==1.1.2
+zeroconf==0.149.16
+keyring==25.7.0
+uuid6==2025.0.1
+qrcode==8.2
+tqdm==4.70.1
+PySide6==6.12.1

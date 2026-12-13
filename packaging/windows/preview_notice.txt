@@ -1,0 +1,38 @@
+MonoLog - Experimental Preview Build
+
+This is an early preview of MonoLog, an encrypted vault with post-quantum
+peer-to-peer sync.
+
+  PREVIEW BUILD. NOT INDEPENDENTLY SECURITY-AUDITED.
+  DON'T USE IT AS THE ONLY COPY OF IMPORTANT DATA.
+
+It is experimental software:
+
+  * Keep your own copies of anything you put in a vault. A bug in a preview
+    build could make a vault unreadable.
+  * The file format and sync protocol may still change between previews.
+  * Known security weaknesses are still open, some of them serious. They
+    are listed in SECURITY.md at https://monologvault.org.
+  * Passwords and keys cannot be reliably erased from memory (a limit of
+    Python). Use BitLocker or device encryption, and close MonoLog when
+    you are done.
+  * The installer is not code-signed yet, so Windows SmartScreen may warn
+    you before it runs.
+
+Where things go:
+
+  * The app:    %LOCALAPPDATA%\Programs\MonoLog (for your account only; no
+                administrator rights needed).
+  * Your data:  %USERPROFILE%\MonoLog, holding the Vaults folder and settings.
+                Vaults you save elsewhere stay where you saved them.
+  * This device's identity keys: Windows Credential Manager.
+
+Uninstalling removes the app, never your vaults or keys.
+
+The first time MonoLog syncs, Windows Firewall may ask whether it may use
+the network. Allow it on private networks so your devices can find each other.
+
+Free for noncommercial use (PolyForm Noncommercial 1.0.0). The licenses of
+bundled components are in THIRD_PARTY_NOTICES.md, next to MonoLog.exe.
+
+https://monologvault.org

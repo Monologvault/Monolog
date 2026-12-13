@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]   # 77+: SPDX license expressions (PEP 639)
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "monolog-vault"
+dynamic = ["version"]
+description = "Encrypted .scaf vaults with post-quantum peer-to-peer sync"
+readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE.md"]
+requires-python = ">=3.10"
+dependencies = [
+    "liboqs-python>=0.15",
+    "cryptography>=42",
+    "portalocker>=2.8",
+    "msgpack>=1.0",
+    "zeroconf>=0.130",
+    "keyring>=25",
+    "uuid6>=2024.1",
+    "qrcode>=7.4",
+    "tqdm>=4.66",
+    "PySide6>=6.7",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10", "pillow>=10"]
+
+[project.scripts]
+monolog-cli = "monolog.cli:run_cli"
+
+[project.gui-scripts]
+monolog = "monolog.gui.main:main"
+
+[project.urls]
+Homepage = "https://monologvault.org"
+
+[tool.setuptools.dynamic]
+version = { attr = "monolog.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"monolog.gui" = ["assets/*.svg", "assets/*.png", "assets/fonts/*"]

@@ -1,0 +1,4 @@
+# Everything needed to build the desktop app and its installer (packaging/build.py).
+-r requirements.txt
+pyinstaller==6.22.3
+pillow==12.2.0
