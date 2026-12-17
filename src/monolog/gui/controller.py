@@ -43,6 +43,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 from monolog import cli, paths
 from monolog.crypto_core import AesGcm, MfaKdf, hashing
 from monolog.daemons import TaSkewer
+from monolog.daemons.syncledger import ledger_path_for, legacy_ledger_path
 from monolog.network.network_worker import NetworkWorker
 from monolog.orchestrator import VaultManager
 from monolog.system import LocalOpcodes
@@ -230,10 +231,12 @@ BACKUP_SIZES = {".ahs": 23, ".als": 60, ".ams": 44}
 
 
 def vault_side_files(path: str) -> list:
-    """Files that belong to a vault: the .scaf, its sync ledger (.enc, as
-    VaultManager names it), the lock file and the crash-recovery backups."""
+    """Files that belong to a vault: the .scaf, its sync ledger (in the app
+    data folder, plus one from an older release next to the vault), the lock
+    file and the crash-recovery backups."""
     backups = [path + s for s in BACKUP_SIZES] + [path + s + ".restored" for s in BACKUP_SIZES]
-    return [path, os.path.splitext(path)[0] + ".enc", path + ".lock"] + backups
+    ledgers = [ledger_path_for(path), legacy_ledger_path(path)]
+    return [path] + ledgers + [path + ".lock"] + backups
 
 
 def delete_vault_files(path: str, report=None) -> list:

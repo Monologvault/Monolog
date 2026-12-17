@@ -7,7 +7,8 @@ import subprocess
 
 class GhostFileIO:
     def __init__(self):
-        self._tempdir_obj = tempfile.TemporaryDirectory()
+        # The prefix lets the uninstaller find folders a crash left behind.
+        self._tempdir_obj = tempfile.TemporaryDirectory(prefix="monolog_ghost_")
         self.tempdir = Path(self._tempdir_obj.name)
         self.writechunk = 2*1024*1024  
     

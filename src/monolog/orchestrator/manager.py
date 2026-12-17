@@ -11,11 +11,14 @@ from monolog.crypto_core import MfaKdf, AesGcm, hashing
 from monolog.vaultmap import VaultMap, VaultDatabase
 from monolog.system import VaultIO, GhostFileIO, IDGenerator, TransferProgress
 from monolog.daemons import SyncLedger
+from monolog.daemons.syncledger import ledger_path_for, adopt_legacy_ledger
 
 class VaultManager:
     def __init__(self, filepath):
         self.filepath = filepath
-        self.ledgerpath = os.path.splitext(self.filepath)[0] + ".enc"
+        # The ledger is this device's sync state, kept in the per-user app
+        # data folder rather than next to the .scaf (see syncledger.py).
+        self.ledgerpath = ledger_path_for(self.filepath)
         self.vaultio = VaultIO(self.filepath)
         #==================================
         self.io_lock = threading.RLock()
@@ -67,6 +70,10 @@ class VaultManager:
         self.hashmap = VaultMap()
         self.vaultdb = VaultDatabase()
         #==================================
+        # A brand-new vault has no history. A ledger already at this path
+        # belongs to an earlier vault that was saved under the same name.
+        if os.path.exists(self.ledgerpath):
+            os.remove(self.ledgerpath)
         self.ledger = SyncLedger(self.ledgerpath, self.dek)
 
 
@@ -92,7 +99,31 @@ class VaultManager:
             None
         
         self._load_state_from_disc()
-        self.ledger = SyncLedger(self.ledgerpath, self.dek)
+        self._open_ledger()
+
+    def _open_ledger(self):
+        """Opens this device's ledger for the vault, rebuilding it if there is none.
+
+        Runs while the vault is being opened, before the skewer exists, under
+        io_lock. It writes only the ledger file in the app data folder, never
+        the .scaf.
+
+        * A ledger from an older release, next to the vault, is moved into
+          the ledger folder once.
+        * No usable ledger (vault copied in by pen drive, ledger deleted, or
+          a file at this path from another vault): rebuild it from the map,
+          every file at its latest v_ts. Without this the device would
+          announce an empty state on its first sync and peers would treat
+          every file in it as one it has never seen.
+        """
+        with self.io_lock:
+            try:
+                adopt_legacy_ledger(self.filepath, self.ledgerpath)
+            except OSError:
+                pass
+            self.ledger = SyncLedger(self.ledgerpath, self.dek)
+            if self.ledger.needs_rebuild:
+                self.ledger.rebuild(self.vaultdb.generate_sync_ledger())
 
     def _load_state_from_disc(self):
         """Rebuilds hashmap + vaultdb from the live Zone 2 map on disk.

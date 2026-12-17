@@ -26,8 +26,11 @@ Where things go:
   * Your data:  %USERPROFILE%\MonoLog, holding the Vaults folder and settings.
                 Vaults you save elsewhere stay where you saved them.
   * This device's identity keys: Windows Credential Manager.
+  * Sync ledgers: %LOCALAPPDATA%\MonoLog\Ledgers (one per vault).
 
-Uninstalling removes the app, never your vaults or keys.
+Uninstalling removes the app and everything it keeps on this computer
+(device keys, settings, log, trusted devices) EXCEPT your vaults (.scaf)
+and their sync ledgers. After reinstalling, pair your devices again.
 
 The first time MonoLog syncs, Windows Firewall may ask whether it may use
 the network. Allow it on private networks so your devices can find each other.

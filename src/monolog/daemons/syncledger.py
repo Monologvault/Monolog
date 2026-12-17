@@ -1,4 +1,7 @@
 import os
+import sys
+import shutil
+import hashlib
 import msgpack
 import threading
 import time
@@ -6,6 +9,62 @@ from monolog.crypto_core import AesGcm
 
 class WrongFileError(Exception):
     pass
+
+
+# ----- Where ledgers live ---------------------------------------------------
+# A ledger is this device's sync state for one vault, so it belongs to the
+# device, not to the vault file: it lives in the per-user application data
+# folder, never next to the .scaf. That way a .scaf can be copied to a pen
+# drive (or anywhere) on its own, and whichever device opens it rebuilds a
+# ledger from the vault's own metadata if it has none (see rebuild()).
+
+def ledger_dir() -> str:
+    """%LOCALAPPDATA%\\MonoLog\\Ledgers on Windows, the platform equivalent elsewhere.
+
+    MONOLOG_LEDGER_DIR overrides it (tests, portable setups).
+    """
+    override = os.environ.get("MONOLOG_LEDGER_DIR")
+    if override:
+        return override
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "MonoLog", "Ledgers")
+
+
+def ledger_path_for(vault_path: str) -> str:
+    """The ledger file for the vault at vault_path.
+
+    Keyed by the vault's absolute path, so two copies of the same vault on one
+    device (or two SV_NODE test nodes) never share a ledger. The vault's name
+    is kept in front of the hash only to make the folder readable.
+    """
+    full = os.path.normcase(os.path.abspath(vault_path))
+    key = hashlib.sha3_256(full.encode("utf-8")).hexdigest()[:24]
+    stem = os.path.splitext(os.path.basename(vault_path))[0]
+    return os.path.join(ledger_dir(), f"{stem}-{key}.enc")
+
+
+def legacy_ledger_path(vault_path: str) -> str:
+    """Where releases before 0.1.0 kept the ledger: next to the vault."""
+    return os.path.splitext(vault_path)[0] + ".enc"
+
+
+def adopt_legacy_ledger(vault_path: str, ledger_path: str) -> bool:
+    """Moves a ledger from next to the vault into the ledger folder, once.
+
+    Only when the ledger folder has none yet: a ledger already there is this
+    device's own, newer state. Returns True if a file was moved.
+    """
+    legacy = legacy_ledger_path(vault_path)
+    if os.path.exists(ledger_path) or not os.path.isfile(legacy):
+        return False
+    os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+    shutil.move(legacy, ledger_path)
+    return True
 
 # Sentinel marking "this uuid had no ledger row before the batch touched it".
 _ABSENT = object()
@@ -43,29 +102,57 @@ class SyncLedger:
             raise WrongFileError("Ledger must be a direct .enc file (not .sync.enc)")
         
     def _boot(self):
+        # needs_rebuild: there is no usable ledger for this vault on this
+        # device -- it was never created here, someone deleted it, or the file
+        # at this path cannot be decrypted with this vault's key (it belongs
+        # to a vault that used to live at the same path). The owner rebuilds
+        # it from the vault's metadata with rebuild().
+        self.needs_rebuild = False
         if not os.path.exists(self._filepath):
             self.ledger = {}
+            self.needs_rebuild = True
             return
-            
-        local_aesgcm = AesGcm(self.dek)
-        with open(self._filepath, 'rb') as f:
-            iv = f.read(12)
-            ciphertext = f.read()
-            
-        file_bytes = local_aesgcm.decrypt_cipherstream(iv, ciphertext)
-        ledger = msgpack.unpackb(file_bytes, raw=False, strict_map_key = False)
+
+        try:
+            local_aesgcm = AesGcm(self.dek)
+            with open(self._filepath, 'rb') as f:
+                iv = f.read(12)
+                ciphertext = f.read()
+            file_bytes = local_aesgcm.decrypt_cipherstream(iv, ciphertext)
+            ledger = msgpack.unpackb(file_bytes, raw=False, strict_map_key = False)
+        except Exception:
+            self.ledger = {}
+            self.needs_rebuild = True
+            return
         #Ensurig dictionary is { uuid: [data_v_ts, meta_v_ts, is_deleted] }
         if isinstance(ledger, dict):
             self.ledger = ledger
         else:
             self.ledger = {}
+            self.needs_rebuild = True
+
+    def rebuild(self, rows: dict):
+        """Replaces the ledger with rows derived from the vault's metadata.
+
+        rows is { uuid: [data_v_ts, meta_v_ts, is_deleted] }, as
+        VaultDatabase.generate_sync_ledger() returns it: every file's data and
+        meta timestamps both set to its latest v_ts. That loses only the
+        rename-vs-edit distinction a live ledger keeps, which costs at most a
+        full re-download of a renamed file on the next sync, never data.
+        """
+        self.ledger = {uuid: list(state) for uuid, state in rows.items()}
+        self.needs_rebuild = False
+        self._flush()
 
     def _flush(self):
             if self.ledger is None:
                 return
             pt = msgpack.packb(self.ledger, use_bin_type=True)
             iv, ciphertext = AesGcm(self.dek).encrypt_cipherstream(pt)
-            
+
+            parent = os.path.dirname(self._filepath)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             tmp_path = self._filepath + ".tmp"
             with open(tmp_path, 'wb') as f:
                 f.write(iv + ciphertext)

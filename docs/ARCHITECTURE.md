@@ -104,7 +104,14 @@ The version number lives in one place, `src/monolog/__init__.py`.
 ### Features at a glance
 
 - **One file per vault.** A `.scaf` container holds the encrypted file chunks, the encrypted
-  metadata map and the wrapped data key. Its sync ledger sits next to it as `<name>.enc`.
+  metadata map and the wrapped data key.
+- **Ledgers belong to the device, not the vault.** A vault's sync ledger (this device's sync
+  state for it) lives in `%LOCALAPPDATA%\MonoLog\Ledgers` (`~/Library/Application Support/MonoLog/Ledgers`
+  on macOS, `~/.local/share/MonoLog/Ledgers` on Linux), named after the vault plus a hash of its
+  path. If it is missing or unreadable, for example because the `.scaf` arrived on a USB drive,
+  opening the vault rebuilds it from the metadata map, with every file's data and meta
+  timestamps set to its latest `v_ts`. A ledger from an older release next to the vault is moved
+  there once.
 - **Two-secret key derivation.** A Master Password and a numeric PIN are chained through two
   Argon2id passes (the PIN derives the salt for the password's KDF), so the key needs both.
 - **Versioned, append-only storage.** Files are addressed by `(UUIDv7, version timestamp)`. Edits

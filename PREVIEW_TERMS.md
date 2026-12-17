@@ -44,8 +44,11 @@ the risks you accept by using it.
 - **We never receive your passwords, PINs, keys or files.** If you forget the master password or
   the PIN of a vault, **no one can recover that vault.**
 - You are responsible for keeping your own backups.
-- Uninstalling removes the app but leaves your vaults and keys in place. Delete them yourself if
-  you no longer need them.
+- Each vault's sync ledger is kept in `%LOCALAPPDATA%\MonoLog\Ledgers`. If it is missing, for
+  example after copying a vault to another computer, MonoLog rebuilds it from the vault.
+- Uninstalling removes the app and everything it keeps on your computer, including the device keys,
+  settings and list of trusted devices, **except your vaults and their sync ledgers**. Delete those
+  yourself if you no longer need them.
 
 ## 4. Network and privacy
 

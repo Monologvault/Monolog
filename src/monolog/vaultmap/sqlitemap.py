@@ -284,15 +284,28 @@ class VaultDatabase:
         self.db.commit()
 
     def generate_sync_ledger(self) -> dict:
-        self.cursor.execute("SELECT uuid, v_ts, is_active FROM files")
+        """A sync ledger rebuilt from the map: { uuid: [data_v_ts, meta_v_ts, is_deleted] }.
+
+        Used when a device has no ledger for a vault (a .scaf copied in by pen
+        drive, or a deleted ledger). For every file, data and meta timestamps
+        are both its latest v_ts:
+          * a file with a live version: that version's v_ts, not deleted;
+          * a file with no live version: its newest row's v_ts, which
+            delete_file() set to the delete time, marked deleted.
+        """
+        self.cursor.execute('''
+            SELECT uuid,
+                   MAX(CASE WHEN is_active = 1 THEN v_ts END) AS live_v_ts,
+                   MAX(v_ts) AS last_v_ts
+            FROM files
+            GROUP BY uuid
+        ''')
         ledger = {}
         for row in self.cursor.fetchall():
-            action_state = "EDIT" if row['is_active'] else "DELETE"
-            
-            ledger[row['uuid']] = {
-                "v_ts": row['v_ts'],
-                "action": action_state
-            }
+            if row['live_v_ts'] is not None:
+                ledger[row['uuid']] = [row['live_v_ts'], row['live_v_ts'], False]
+            else:
+                ledger[row['uuid']] = [row['last_v_ts'], row['last_v_ts'], True]
         return ledger
 
     

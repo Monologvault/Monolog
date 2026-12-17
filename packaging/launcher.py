@@ -116,6 +116,14 @@ def selftest(report_path: str) -> int:
 if os.environ.get("MONOLOG_SELFTEST"):
     sys.exit(selftest(os.environ["MONOLOG_SELFTEST"]))
 
+# The uninstaller runs this before deleting the program files: remove
+# everything MonoLog keeps on this device except vaults and their ledgers
+# (see monolog/cleanup.py). No window opens.
+if "--purge-local-data" in sys.argv[1:]:
+    from monolog.cleanup import purge_local_data
+    purge_local_data()
+    sys.exit(0)
+
 from monolog.gui.main import main  # noqa: E402
 
 sys.exit(main())
