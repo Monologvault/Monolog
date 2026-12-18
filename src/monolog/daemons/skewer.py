@@ -110,6 +110,13 @@ class TaSkewer:
                 new_virtual_path=args["new_virtual_path"]
             )
 
+        elif opcode == LocalOpcodes.LOCAL_COPY:
+            self.orchestrator.copy_file(
+                uuid=args["uuid"],
+                active_v_ts=args["active_v_ts"],
+                new_virtual_path=args["new_virtual_path"]
+            )
+
         elif opcode == LocalOpcodes.LOCAL_FORK:
             
             self.orchestrator.fork_conflicted_copy(

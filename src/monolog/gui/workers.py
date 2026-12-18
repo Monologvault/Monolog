@@ -1,4 +1,4 @@
-"""Background execution for the GUI preview.
+"""Background execution for the desktop app.
 
 Nothing slow runs on the Qt main thread: Argon2id unlock, ingest, decrypt,
 network scans and sync sessions all run as `Task`s on a QThreadPool and report

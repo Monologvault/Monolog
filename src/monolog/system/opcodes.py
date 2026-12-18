@@ -103,6 +103,7 @@ class LocalOpcodes:
     LOCAL_RESTORE = b"Q1006" # Restore an archived/deleted file version
     LOCAL_BATCH = b"Q1007" # Ingest an entire local folder as one commit
     LOCAL_SYNC_POLICY = b"Q1008" # Mark a file local only (-1) or put it back into sync (3)
+    LOCAL_COPY = b"Q1009" # Duplicate a file to another path in this vault (Copy and Paste)
     
     # --- NETWORK QUEUEING (Q2) ---
     NET_DATA     = b"Q2000"  #Incoming File Data (Ingest/Edit). Maps to [V4000]

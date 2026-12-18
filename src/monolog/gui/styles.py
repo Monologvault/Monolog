@@ -1,4 +1,4 @@
-"""QSS for the MonoLog GUI preview.
+"""QSS for the MonoLog desktop app.
 
 Every value below comes from the Figma file "SecureVault Monolog - V2 GUI",
 page "Monolog V3 - square" (frames: Home tab, Mesh tab, Welcome: vault picker,

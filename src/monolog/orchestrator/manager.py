@@ -1,4 +1,6 @@
 import os
+import hashlib
+import hmac
 import time
 import struct
 import concurrent.futures
@@ -7,9 +9,10 @@ import portalocker
 import tempfile
 from collections import deque
 
-from monolog.crypto_core import MfaKdf, AesGcm, hashing
+from monolog.crypto_core import MfaKdf, AesGcm
 from monolog.vaultmap import VaultMap, VaultDatabase
 from monolog.system import VaultIO, GhostFileIO, IDGenerator, TransferProgress
+from monolog.secure_erase import wipe, lock_memory, unlock_memory
 from monolog.daemons import SyncLedger
 from monolog.daemons.syncledger import ledger_path_for, adopt_legacy_ledger
 
@@ -53,9 +56,7 @@ class VaultManager:
         #==================================   
         salt = os.urandom(16)
         kdf = MfaKdf(existing_salt = salt)
-        self.kek_hash = bytearray(kdf.derive(master_pass, weak_pass))
-        #==================================
-        self.dek = bytearray(os.urandom(32))
+        self._set_keys(kdf.derive(master_pass, weak_pass), os.urandom(32))
         dek_aesgcm = AesGcm(self.kek_hash)
         dek_iv, encrypted_dek = dek_aesgcm.encrypt_cipherstream(self.dek)
         #==================================
@@ -81,11 +82,25 @@ class VaultManager:
         self.check, self.major, self.minor, self.patch, self.salt = self.vaultio.read_header()
         #==================================
         kdf = MfaKdf(existing_salt = self.salt)
-        self.kek_hash = bytearray(kdf.derive(master_password, weak_password))
+        raw_kek = kdf.derive(master_password, weak_password)
         #==================================
         dek_iv, encrypted_dek = self.vaultio.read_lockbox()
-        dek_aesgcm = AesGcm(self.kek_hash)
-        self.dek = bytearray(dek_aesgcm.decrypt_cipherstream(dek_iv, encrypted_dek))
+        try:
+            raw_dek = AesGcm(raw_kek).decrypt_cipherstream(dek_iv, encrypted_dek)
+        except Exception:
+            wipe(raw_kek)
+            raise
+        self._set_keys(raw_kek, raw_dek)
+
+    def _set_keys(self, raw_kek: bytes, raw_dek: bytes):
+        """Keep the KEK and DEK only as bytearrays (wiped on lock), locked out of the
+        page file where the OS allows it, and zero the bytes they were made from."""
+        self.kek_hash = bytearray(raw_kek)
+        self.dek = bytearray(raw_dek)
+        wipe(raw_kek)
+        wipe(raw_dek)
+        lock_memory(self.kek_hash)
+        lock_memory(self.dek)
 
 
     def boot_vault(self):
@@ -177,7 +192,8 @@ class VaultManager:
                     except OSError:
                         pass
             if hasattr(self, 'kek_hash') and self.kek_hash:
-                self.kek_hash[:] = b'\x00' * len(self.kek_hash)
+                wipe(self.kek_hash)
+                unlock_memory(self.kek_hash)
                 del self.kek_hash
                 
             if hasattr(self, 'ledger') and self.ledger is not None:
@@ -185,7 +201,8 @@ class VaultManager:
                 del self.ledger
                 
             if hasattr(self, 'dek') and self.dek:
-                self.dek[:] = b'\x00' * len(self.dek)
+                wipe(self.dek)
+                unlock_memory(self.dek)
                 del self.dek
 
     # Category 2 : Data Modification (Ingest, Rename, Delete)
@@ -975,10 +992,14 @@ class VaultManager:
             current_size = os.path.getsize(ghost_filepath)
             current_mtime = os.path.getmtime(ghost_filepath)
             
+            # original_hash is SHA-256 of the file as it was decrypted (gui/controller.py, cli.py).
+            sha = hashlib.sha256()
             with open(ghost_filepath, 'rb') as f:
-                current_hash = hashing.hash_key(f.read())
+                for block in iter(lambda: f.read(2 * 1024 * 1024), b""):
+                    sha.update(block)
+            content_changed = not hmac.compare_digest(sha.digest(), original_hash)
 
-            is_changed = hashing.hash_verify(current_hash, original_hash) or (current_size != original_size) or (current_mtime > original_mtime)
+            is_changed = content_changed or (current_size != original_size) or (current_mtime > original_mtime)
 
             if is_changed:
                 old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
@@ -1009,36 +1030,51 @@ class VaultManager:
     def fork_conflicted_copy(self, uuid: bytes, active_v_ts: int):
         with self.io_lock:
             old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
-            old_chunks = self.hashmap.get_meta(uuid, active_v_ts)
-            if not old_meta or not old_chunks:
+            if not old_meta:
                 return
-
             stem, ext = os.path.splitext(old_meta['virtual_path'])
-            conflict_path = self.vaultdb.assign_name(f"{stem} (Conflicted Copy){ext}")
-            VaultDatabase.check_path_length(conflict_path)
+            self._duplicate_file(uuid, active_v_ts, f"{stem} (Conflicted Copy){ext}")
 
-            new_uuid = IDGenerator.generate_file_id()
-            fork_ts = int(time.time())
-            new_chunks = []
+    def copy_file(self, uuid: bytes, active_v_ts: int, new_virtual_path: str):
+        """Copy and Paste inside the vault (LOCAL_COPY). The copy is a new file
+        with its own UUID; a taken name gets a ' (1)' suffix. Returns the new UUID."""
+        with self.io_lock:
+            return self._duplicate_file(uuid, active_v_ts, new_virtual_path)
 
-            # Copy raw encrypted chunks to EOF under the new UUID
-            for chunk in old_chunks:
-                raw_ct = self.vaultio.read_cargo(chunk['start'], chunk['end'])
-                start_byte = self.vaultio.get_eof()
-                end_byte = start_byte + len(raw_ct)
-                self.vaultio.append_cargo(raw_ct)
-                new_chunks.append({
-                    "iv": chunk['iv'],
-                    "start": start_byte,
-                    "end": end_byte
-                })
+    def _duplicate_file(self, uuid: bytes, active_v_ts: int, target_path: str):
+        """Shared by fork_conflicted_copy and copy_file; the caller holds io_lock.
+        Appends a copy of the file's encrypted chunks under a new UUID."""
+        old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
+        old_chunks = self.hashmap.get_meta(uuid, active_v_ts)
+        if not old_meta or not old_chunks:
+            return None
 
-            meta_dict = {
-                "size_bytes": old_meta['size_bytes'],
-                "created_at": old_meta['created_at'],
-                "is_active": True
-            }
-            self.hashmap.add_file(new_uuid, fork_ts, new_chunks)
-            self.vaultdb.inmo_file(new_uuid, fork_ts, conflict_path, meta_dict)
-            self.ledger.append_event(new_uuid, fork_ts, self.ledger.ACTION_INGEST)
-            self.sync_map_to_disc()
+        new_path = self.vaultdb.assign_name(target_path)
+        VaultDatabase.check_path_length(new_path)
+
+        new_uuid = IDGenerator.generate_file_id()
+        new_ts = int(time.time())
+        new_chunks = []
+
+        # Copy raw encrypted chunks to EOF under the new UUID
+        for chunk in old_chunks:
+            raw_ct = self.vaultio.read_cargo(chunk['start'], chunk['end'])
+            start_byte = self.vaultio.get_eof()
+            end_byte = start_byte + len(raw_ct)
+            self.vaultio.append_cargo(raw_ct)
+            new_chunks.append({
+                "iv": chunk['iv'],
+                "start": start_byte,
+                "end": end_byte
+            })
+
+        meta_dict = {
+            "size_bytes": old_meta['size_bytes'],
+            "created_at": old_meta['created_at'],
+            "is_active": True
+        }
+        self.hashmap.add_file(new_uuid, new_ts, new_chunks)
+        self.vaultdb.inmo_file(new_uuid, new_ts, new_path, meta_dict)
+        self.ledger.append_event(new_uuid, new_ts, self.ledger.ACTION_INGEST)
+        self.sync_map_to_disc()
+        return new_uuid

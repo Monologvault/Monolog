@@ -1,4 +1,4 @@
-"""Reusable widgets for the GUI preview (icons, ribbon parts, row painters,
+"""Reusable widgets for the desktop app (icons, ribbon parts, row painters,
 progress pop-ups, password fields). Geometry follows the Figma frames."""
 import os
 from functools import lru_cache
@@ -151,6 +151,7 @@ class RowDelegate(QStyledItemDelegate):
         self.icon_text_x = icon_text_x
         self.dot_column = dot_column
         self.primary_columns = set(primary_columns)
+        self.icon_px = 18
         self.selected = QColor(43, 111, 208, 31)
         self.hover = QColor("#f6f8fb")
 
@@ -173,8 +174,8 @@ class RowDelegate(QStyledItemDelegate):
         if col == 0:
             deco = index.data(Qt.DecorationRole)
             if isinstance(deco, QIcon) and not deco.isNull():
-                top = rect.y() + (rect.height() - 18) // 2
-                deco.paint(painter, x + self.first_pad, top, 18, 18)
+                top = rect.y() + (rect.height() - self.icon_px) // 2
+                deco.paint(painter, x + self.first_pad, top, self.icon_px, self.icon_px)
                 x += self.icon_text_x
             else:
                 x += self.first_pad

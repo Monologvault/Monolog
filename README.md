@@ -8,7 +8,7 @@ It comes as a desktop app and a command-line app. The Windows installer is on
 [monologvault.org](https://monologvault.org) and on the
 [Releases](https://github.com/Monologvault/monolog/releases) page.
 
-> **Preview build. Not independently security-audited. Don't use it as the only copy of important
+> **Alpha release. Not independently security-audited. Don't use it as the only copy of important
 > data.**
 
 ## Run from source
@@ -43,8 +43,16 @@ python -m monolog          # desktop app
 python -m monolog.cli      # command line
 ```
 
+Run the tests:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
 How it works inside, how to build the installer, and the benchmarks are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Changes between versions are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Known issues
 
@@ -53,7 +61,12 @@ Known security issues, and how to report a new one privately, are listed in
 
 ## License
 
-[PolyForm Noncommercial License 1.0.0](LICENSE.md). Noncommercial use is free. For commercial use,
-contact licensing@monologvault.org. Bundled third-party components keep their own licenses; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Preview builds also come with the
-[Experimental Preview Terms and Conditions](PREVIEW_TERMS.md).
+Copyright 2026 Varun Panicker. MonoLog Vault is free software under the
+[GNU Affero General Public License, version 3 or later](LICENSE) (AGPL-3.0-or-later); see
+[NOTICE.md](NOTICE.md) for a plain-language summary. Version 0.1.0 was released under the PolyForm
+Noncommercial License, kept in [LICENSES/](LICENSES/PolyForm-Noncommercial-1.0.0.md) for the record.
+
+- The MonoLog Vault name and logo are not covered by the license: see [TRADEMARKS.md](TRADEMARKS.md).
+- Bundled third-party components keep their own licenses: see
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Release builds also come with the [Alpha Release Terms and Conditions](RELEASE_TERMS.md).

@@ -1,0 +1,49 @@
+# Runs the test suite on every push and pull request.
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      LIBOQS_VERSION: "0.15.0"
+      OQS_INSTALL_PATH: ${{ github.workspace }}/_oqs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Cache liboqs
+        id: oqs-cache
+        uses: actions/cache@v4
+        with:
+          path: _oqs
+          key: liboqs-${{ env.LIBOQS_VERSION }}-${{ runner.os }}
+
+      - name: Build liboqs from its pinned release tag
+        if: steps.oqs-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$LIBOQS_VERSION" https://github.com/open-quantum-safe/liboqs
+          cmake -S liboqs -B liboqs/build -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF \
+                -DOQS_BUILD_ONLY_LIB=ON -DCMAKE_INSTALL_PREFIX="$OQS_INSTALL_PATH"
+          cmake --build liboqs/build --parallel
+          cmake --install liboqs/build
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Byte-compile every module
+        run: python -m compileall -q src tests
+
+      - name: Run tests
+        run: python -m pytest -q
+        env:
+          LD_LIBRARY_PATH: ${{ env.OQS_INSTALL_PATH }}/lib
+          QT_QPA_PLATFORM: offscreen

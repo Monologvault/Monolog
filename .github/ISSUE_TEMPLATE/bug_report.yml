@@ -1,0 +1,52 @@
+name: Bug report
+description: Something in MonoLog Vault does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems must not be reported here.** Use the repository's Security tab
+        (Report a vulnerability) or email security@monologvault.org.
+        Never attach a real vault, your master password or your PIN.
+  - type: input
+    id: version
+    attributes:
+      label: MonoLog Vault version
+      placeholder: 0.1.0 (Alpha)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run it?
+      options: [Windows installer, Windows portable zip, From source]
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 24H2, 64-bit
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: Step by step, so it can be reproduced.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        App problems: monolog.log in %USERPROFILE%\MonoLog. Install problems: the newest
+        "Setup Log ….txt" in %TEMP%. Remove anything private before pasting.
+      render: text

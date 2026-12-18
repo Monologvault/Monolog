@@ -1,4 +1,4 @@
-# Runtime dependencies, pinned to the versions the preview build was tested with.
+# Runtime dependencies, pinned to the versions the release builds were tested with.
 # liboqs-python 0.15 needs the native liboqs 0.15 library (see README).
 liboqs-python==0.15.0
 cryptography==50.0.2

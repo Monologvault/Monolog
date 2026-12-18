@@ -69,9 +69,11 @@ class VaultDynamicManager:
 
         with self.orchestrator.io_lock:
             self.orchestrator.sync_map_to_disc()
-            base_filename = os.path.splitext(os.path.basename(self.orchestrator.filepath))[0]
-            transit_path = os.path.join(tempfile.gettempdir(), f"{base_filename}.tmp")
-            shutil.copy2(self.filepath, transit_path)
+            # A fresh, private file (mkstemp: random name, owner-only on POSIX), not a
+            # predictable <vault>.tmp in the shared temp folder.
+            fd, transit_path = tempfile.mkstemp(prefix="monolog_transit_", suffix=".tmp")
+            os.close(fd)
+            shutil.copyfile(self.filepath, transit_path)
 
         with open(transit_path, 'r+b') as tfile:
             tfile.seek(0)
@@ -156,7 +158,9 @@ class VaultDynamicManager:
         """
         USE CAUTIOUSLY: Re-encrypts the entire vault (including .del_).
         """
-        self.tmp_path = os.path.join(tempfile.gettempdir(), f"{os.path.basename(self.filepath)}.tmp")
+        # Next to the vault, so os.replace() below stays on one drive (a vault on D:
+        # with %TEMP% on C: could not be replaced) and the swap is atomic.
+        self.tmp_path = f"{self.filepath}.rotate-{os.urandom(4).hex()}.tmp"
         self.tmpvaultio = VaultIO(self.tmp_path)
         #==================================
         old_kek = bytearray(32)

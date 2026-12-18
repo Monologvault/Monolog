@@ -1,4 +1,5 @@
 import os
+from monolog.secure_erase import wipe
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -36,9 +37,11 @@ class MfaKdf:
             kdf2 = Argon2id(hidden_salt, 32, self.iterations, self.lanes, self.memory)
             self.hash = kdf2.derive(master_password)
             self._used = True
-            master_password = b""
-            weak_password = b""
-            hidden_salt = b""
+            # These bytes objects were created here and are referenced nowhere else,
+            # so they can be zeroed in place (rebinding the names would not erase them).
+            wipe(master_password)
+            wipe(weak_password)
+            wipe(hidden_salt)
             return(self.hash)
         else: 
             raise Exception("Instance already used, cannot use more than once")

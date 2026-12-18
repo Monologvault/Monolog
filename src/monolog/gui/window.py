@@ -1,4 +1,4 @@
-"""MainWindow for the GUI preview.
+"""MainWindow for the desktop app.
 
 Figma's absolute frames are rebuilt with box/grid layouts (margins and
 spacings taken from the frame coordinates). The window knows nothing about
@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QLabel,
 )
 
+from monolog import APP_TITLE, VERSION_LABEL  # window title, defined once in monolog/__init__.py
+from monolog.gui.keytips import KeyTips
 from monolog.gui.widgets import (
     ROLE_DOT, ROLE_PAYLOAD, ClickableFrame, Label, ProgressCard, RibbonButton,
     RibbonGroup, RowDelegate, SvgIcon, VSep, icon, icon_button, repolish, small_button,
@@ -27,8 +29,6 @@ MIN_SIZE = QSize(1024, 640)
 # Shared chrome
 # ---------------------------------------------------------------------------
 
-# Window title and packaged-app name for this build.
-APP_TITLE = "MonoLog - Experimental Preview Build"
 
 class TitleBar(QFrame):
     """34 px bar with the app name only (no vault file name, by request)."""
@@ -189,6 +189,7 @@ class WelcomePage(QWidget):
     removeVault = Signal(str)               # from the home list only; the file stays
     deleteVault = Signal(str)               # deletes the vault's files
     viewModeChanged = Signal(str)           # "grid" | "list"
+    aboutRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -211,13 +212,13 @@ class WelcomePage(QWidget):
         row.setSpacing(8)
         row.addWidget(Label("Vaults", "sectionTitle"))
         row.addSpacing(22)
-        new_button = square_button("plus_small.svg", "New vault: choose where to save the .scaf file")
-        new_button.clicked.connect(self.createVault)
-        open_button = square_button("open_vault_small.svg", "Open a vault file…")
-        open_button.clicked.connect(self.openVaultFile)
-        clone_button = square_button("link_small.svg", "Clone a vault from a peer")
-        clone_button.clicked.connect(self.cloneVault)
-        for b in (new_button, open_button, clone_button):
+        self.new_button = square_button("plus_small.svg", "New vault: choose where to save the .scaf file (Alt, N)")
+        self.new_button.clicked.connect(self.createVault)
+        self.open_button = square_button("open_vault_small.svg", "Open a vault file… (Alt, O)")
+        self.open_button.clicked.connect(self.openVaultFile)
+        self.clone_button = square_button("link_small.svg", "Clone a vault from a peer (Alt, C)")
+        self.clone_button.clicked.connect(self.cloneVault)
+        for b in (self.new_button, self.open_button, self.clone_button):
             row.addWidget(b)
         row.addStretch(1)
         self.grid_button = square_button("view_grid.svg", "Show vaults as tiles", checkable=True)
@@ -286,6 +287,12 @@ class WelcomePage(QWidget):
         lp.addWidget(self.list_empty)
         self.views.addWidget(list_page)
         body.addWidget(self.views, 1)
+        body.addSpacing(10)
+        self.about_link = QLabel(f'MonoLog Vault {VERSION_LABEL} · <a href="about" style="color: inherit;">About</a>')
+        self.about_link.setObjectName("dropHint")
+        self.about_link.setTextFormat(Qt.RichText)
+        self.about_link.linkActivated.connect(lambda _href: self.aboutRequested.emit())
+        body.addWidget(self.about_link)
         page.addLayout(body, 1)
 
         self.new_tile = ActionTile("plus.svg", "New vault")
@@ -389,10 +396,16 @@ class HomeRibbon(QFrame):
         lay.addWidget(VSep(), 0, Qt.AlignVCenter)
 
         self.rename = RibbonButton("Rename", "rename.svg")
+        self.ingest_file.setToolTip("Ingest files into this folder (Alt, H, I)")
+        self.ingest_folder.setToolTip("Ingest a folder into this folder (Alt, H, G)")
+        self.new_folder.setToolTip("New folder (Alt, H, N)")
+        self.open.setToolTip("Open the selected file (Enter)")
+        self.export.setToolTip("Export the selection to a folder on this computer (Alt, H, E)")
         self.rename.setToolTip("Rename the selected file or folder (F2)")
         self.recycle = RibbonButton("Move to\nRecycle Bin", "recycle.svg", width=90)
         self.restore = RibbonButton("Restore\nDeleted", "restore.svg")
-        self.restore.setToolTip("Bring back files that were moved to the Recycle Bin")
+        self.restore.setToolTip("Bring back files that were moved to the Recycle Bin (Alt, H, U)")
+        self.recycle.setToolTip("Move the selection to the Recycle Bin (Delete)")
         lay.addWidget(RibbonGroup("Organize", [self.rename, self.recycle, self.restore]))
         lay.addWidget(VSep(), 0, Qt.AlignVCenter)
         lay.addStretch(1)
@@ -455,6 +468,7 @@ class MeshRibbon(QFrame):
 # Home tab body: address row, file list, preview pane, pop-ups, drop zone
 # ---------------------------------------------------------------------------
 class FileList(QTreeWidget):
+    zoomStep = Signal(int)            # Ctrl + mouse wheel: +1 / -1
     COLUMNS = ("Name", "Date modified", "Size", "Sync")
     WIDTHS = (491, 277, 158, 214)     # x = 16 / 491 / 768 / 926 in the frame
 
@@ -499,6 +513,15 @@ class FileList(QTreeWidget):
     # pattern does when the rectangle resizes.
     BAND_FILL = QColor(43, 111, 208, 36)
     BAND_LINE = QColor("#2b6fd0")
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            steps = event.angleDelta().y()
+            if steps:
+                self.zoomStep.emit(1 if steps > 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
@@ -629,6 +652,20 @@ class ExplorerView(QWidget):
         self._payloads = {}
         self.drops_enabled = True
         self.setAcceptDrops(True)
+
+    # -- zoom (Ctrl + / Ctrl - / Ctrl 0, Ctrl + mouse wheel) ------------------
+    def set_zoom(self, factor: float):
+        """Scale the file list's text, icons and rows. 1.0 is the normal size."""
+        d = self.list.itemDelegate()
+        d.row_height = round(34 * factor)
+        d.icon_px = round(18 * factor)
+        d.first_pad = round(16 * factor)
+        d.icon_text_x = round(44 * factor)
+        self.list.setStyleSheet(
+            f"QTreeWidget#fileList {{ font-size: {round(13 * factor)}px; }}"
+            f" QTreeWidget#fileList QHeaderView::section {{ font-size: {round(12 * factor)}px; }}")
+        self.list.doItemsLayout()
+        self.list.viewport().update()
 
     # -- preview pane (300 px, collapsible) ----------------------------------
     def _build_preview(self) -> QFrame:
@@ -1036,7 +1073,7 @@ class VaultPage(QWidget):
             tab.setEnabled(enabled)
             tab.setCursor(Qt.PointingHandCursor)
             if not enabled:
-                tab.setToolTip("Not part of this preview")
+                tab.setToolTip("Not available yet")
             sl.addWidget(tab, 0, Qt.AlignBottom)
             self.tabs[name] = tab
         sl.addStretch(1)
@@ -1115,6 +1152,12 @@ class MainWindow(QMainWindow):
     deleteVaultRequested = Signal(str)
     vaultViewModeChanged = Signal(str)
     activity = Signal()                      # any user input (auto-lock reset)
+    copyRequested = Signal()                 # Ctrl+C
+    cutRequested = Signal()                  # Ctrl+X
+    pasteRequested = Signal()                # Ctrl+V
+    zoomRequested = Signal(int)              # +1 bigger, -1 smaller, 0 normal size
+    shortcutsRequested = Signal()            # F1, File > Keyboard Shortcuts
+    aboutRequested = Signal()                # File > About, the Home page footer
     # Mesh tab
     autoSyncToggled = Signal(bool)
     beaconToggled = Signal(bool)
@@ -1153,6 +1196,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self._wire()
+        self.keytips = KeyTips(self)
         self.show_welcome()
 
     def _initial_size(self) -> QSize:
@@ -1175,6 +1219,7 @@ class MainWindow(QMainWindow):
         w.removeVault.connect(self.removeVaultRequested)
         w.deleteVault.connect(self.deleteVaultRequested)
         w.viewModeChanged.connect(self.vaultViewModeChanged)
+        w.aboutRequested.connect(self.aboutRequested)
         w.cloneVault.connect(self.cloneRequested)
 
         v = self.vault
@@ -1217,6 +1262,9 @@ class MainWindow(QMainWindow):
         menu.addAction("Defragment Vault…", self.defragmentRequested.emit)
         menu.addAction("Restore Deleted Files…", self.restoreDeletedRequested.emit)
         menu.addSeparator()
+        menu.addAction("Keyboard Shortcuts…\tF1", self.shortcutsRequested.emit)
+        menu.addAction("About MonoLog Vault…", self.aboutRequested.emit)
+        menu.addSeparator()
         menu.addAction("Exit MonoLog", self.exitRequested.emit)
         v.file_tab.setMenu(menu)
 
@@ -1231,6 +1279,27 @@ class MainWindow(QMainWindow):
         enter = QShortcut(QKeySequence(Qt.Key_Return), ex.list)
         enter.setContext(Qt.WidgetShortcut)
         enter.activated.connect(self._activate_current)
+
+        # Cut, Copy and Paste. In the search box these keys keep their usual
+        # text-editing meaning: a focused line edit claims them first.
+        for keys, handler in ((("Ctrl+C",), self.copyRequested), (("Ctrl+X",), self.cutRequested),
+                              (("Ctrl+V",), self.pasteRequested)):
+            for key in keys:
+                shortcut = QShortcut(QKeySequence(key), ex)
+                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(handler)
+
+        # Zoom the file list: Ctrl + / Ctrl - / Ctrl 0 (and Ctrl + mouse wheel).
+        for keys, step in ((("Ctrl+=", "Ctrl++"), 1), (("Ctrl+-",), -1), (("Ctrl+0",), 0)):
+            for key in keys:
+                shortcut = QShortcut(QKeySequence(key), v)
+                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(lambda s=step: self.zoomRequested.emit(s))
+        ex.list.zoomStep.connect(self.zoomRequested)
+
+        help_key = QShortcut(QKeySequence(Qt.Key_F1), self)
+        help_key.setContext(Qt.WindowShortcut)
+        help_key.activated.connect(self.shortcutsRequested)
 
     def _switch_tab(self, name: str):
         v = self.vault
@@ -1265,6 +1334,10 @@ class MainWindow(QMainWindow):
             menu.addAction("Export to OS", self.exportRequested.emit)
             menu.addAction("Rename", self.renameRequested.emit).setEnabled(single)
             menu.addSeparator()
+            menu.addAction("Cut\tCtrl+X", self.cutRequested.emit)
+            menu.addAction("Copy\tCtrl+C", self.copyRequested.emit)
+            menu.addAction("Paste\tCtrl+V", self.pasteRequested.emit)
+            menu.addSeparator()
             delete = menu.addAction("Move to Recycle Bin", self.deleteRequested.emit)
             delete.setShortcut(QKeySequence.Delete)
             more = menu.addMenu("More options")
@@ -1277,8 +1350,39 @@ class MainWindow(QMainWindow):
             menu.addAction("Ingest Folder…", self.ingestFolderRequested.emit)
             menu.addAction("New Folder", self.newFolderRequested.emit)
             menu.addSeparator()
+            menu.addAction("Paste\tCtrl+V", self.pasteRequested.emit)
+            menu.addSeparator()
             menu.addAction("Refresh", self.refreshRequested.emit)
         menu.exec(global_pos)
+
+    # -- key tips (tap Alt; see keytips.py) --------------------------------------
+    def keytip_root(self) -> str:
+        return "tabs" if self.vault_visible() else "welcome"
+
+    @staticmethod
+    def keytip_parent(level: str):
+        return "tabs" if level in ("Home", "Mesh") else None
+
+    def keytip_targets(self, level: str):
+        v, w = self.vault, self.welcome
+        if level == "welcome":
+            return [("N", w.new_button, w.new_button.click, None),
+                    ("O", w.open_button, w.open_button.click, None),
+                    ("C", w.clone_button, w.clone_button.click, None)]
+        if level == "tabs":
+            return [("F", v.file_tab, v.file_tab.showMenu, None),
+                    ("H", v.tabs["Home"], v.tabs["Home"].click, "Home"),
+                    ("M", v.tabs["Mesh"], v.tabs["Mesh"].click, "Mesh")]
+        if level == "Home":
+            r = v.home_ribbon
+            return [(k, b, b.click, None) for k, b in (
+                ("I", r.ingest_file), ("G", r.ingest_folder), ("N", r.new_folder), ("O", r.open),
+                ("E", r.export), ("R", r.rename), ("D", r.recycle), ("U", r.restore), ("X", r.exit))]
+        if level == "Mesh":
+            r = v.mesh_ribbon
+            return [(k, b, b.click, None) for k, b in (
+                ("A", r.auto_sync), ("P", r.beacon), ("C", r.connect), ("T", r.trusted), ("L", r.ledger))]
+        return []
 
     # -- page switching ------------------------------------------------------
     def show_welcome(self):

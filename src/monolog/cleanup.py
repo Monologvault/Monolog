@@ -22,6 +22,8 @@ import os
 import shutil
 import tempfile
 
+from monolog.secure_erase import shred_file
+
 LIBRARY_FILE = ".monolog_home.json"
 BACKUP_SUFFIXES = (".ahs", ".als", ".ams")
 
@@ -45,11 +47,7 @@ def _shred_tree(folder: str, removed: list):
         for name in files:
             path = os.path.join(root, name)
             try:
-                size = os.path.getsize(path)
-                with open(path, "r+b") as f:
-                    f.write(b"\x00" * size)
-                    f.flush()
-                    os.fsync(f.fileno())
+                shred_file(path)
             except OSError:
                 pass
     _remove(folder, removed)

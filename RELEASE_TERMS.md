@@ -1,24 +1,25 @@
-# MonoLog Vault — Experimental Preview Terms and Conditions
+# MonoLog Vault (Alpha) — Terms and Conditions
 
-Version 0.1.0 · 13 December 2026
+For MonoLog Vault 0.1.1 (Alpha) · 17 December 2026
 
-These terms apply to the MonoLog Vault experimental preview builds, which are the "preview". They
+These terms apply to the MonoLog Vault alpha release builds (the "alpha release"). They
 cover the installer, the app and the command-line tool. Read them before you install. **By
-installing or using the preview, you agree to these terms and to the PolyForm Noncommercial
-License 1.0.0 in `LICENSE.md`.**
+installing or using the alpha release, you accept the risks these terms describe.**
 
-The License gives you the right to use, copy, modify and share MonoLog Vault. These terms do not
-take away any right the License gives you. They describe what the preview is, and they set out
-the risks you accept by using it.
+MonoLog Vault is free software under the GNU Affero General Public License, version 3 or later (the
+"License", in `LICENSE`; a plain-language summary is in `NOTICE.md`). The License gives you the right
+to use, study, copy, modify and share MonoLog Vault, for any purpose. These terms do not restrict or
+take away any right the License gives you. They describe what the alpha release is, and they set
+out the risks you accept by using it.
 
-## 1. This is experimental software
+## 1. This is alpha software
 
-- The preview is unfinished. It may contain bugs that crash the app, damage a vault or make a
+- The alpha release is unfinished. It may contain bugs that crash the app, damage a vault or make a
   vault unreadable.
 - The vault file format, the sync protocol and the features may change in later versions, without
   any guarantee that older vaults or devices will keep working with them.
-- A preview may be withdrawn or replaced at any time.
-- **The preview is not intended for production or critical use.**
+- An alpha release may be withdrawn or replaced at any time.
+- **The alpha release is not intended for production or critical use.**
 
 ## 2. Security
 
@@ -30,9 +31,10 @@ the risks you accept by using it.
   - trigger a remote wipe.
 
   They are all listed in `SECURITY.md`.
-- Because the app is written in Python, passwords, keys and decrypted file contents cannot be
-  reliably erased from memory. They may also be written to the page file or hibernation file.
-- **Don't use the preview as the only copy of important data.** Don't use it to protect
+- MonoLog erases passwords, keys and decrypted data from memory where it can, but because the app
+  is written in Python, it cannot guarantee that every copy is erased. Copies may also be written to
+  the page file or hibernation file. `SECURITY.md` explains what is and is not erased.
+- **Don't use the alpha release as the only copy of important data.** Don't use it to protect
   information whose loss or exposure could seriously harm you or anyone else, such as medical,
   financial, legal or safety-critical information.
 - Report vulnerabilities privately, as `SECURITY.md` describes.
@@ -52,7 +54,7 @@ the risks you accept by using it.
 
 ## 4. Network and privacy
 
-- The preview has no accounts, no telemetry and no analytics. It does not connect to the
+- The alpha release has no accounts, no telemetry and no analytics. It does not connect to the
   internet.
 - To find and sync your devices, it uses your **local network**:
   - It announces this computer's name, a device identifier and a port number to other devices on
@@ -60,29 +62,29 @@ the risks you accept by using it.
   - During pairing, the two devices exchange their names and models.
 - Use pairing and sync only on networks you trust.
 
-## 5. Permitted use
+## 5. Your responsibilities
 
-- You may use the preview **only for noncommercial purposes**, as `LICENSE.md` defines them,
-  unless you have a separate commercial license (licensing@monologvault.org).
+- The License sets out what you may do with MonoLog Vault. If you share copies, modified or not,
+  follow its conditions: keep them under the same License and make the source code available.
 - **You are responsible for complying with the laws that apply to you.** That includes laws on
   the use, import and export of encryption software.
-- Do not use the preview to harm others or to break the law.
+- The MonoLog Vault name and logo are not covered by the License; see `TRADEMARKS.md`.
 
 ## 6. No warranty
 
-**The preview is provided "as is" and "as available", without any warranty of any kind.** That
+**The alpha release is provided "as is" and "as available", without any warranty of any kind.** That
 includes any warranty that it is:
 - secure;
 - free of errors;
 - fit for a particular purpose;
 - compatible with future versions.
 
-The License's own disclaimer also applies.
+The License's own disclaimer of warranty (sections 15 and 16 of the License) also applies.
 
 ## 7. Limitation of liability
 
 To the fullest extent the law allows, the MonoLog Vault developers are not liable for any loss
-or damage arising from the preview or your use of it, however it is caused. That includes:
+or damage arising from the alpha release or your use of it, however it is caused. That includes:
 - loss or corruption of data;
 - disclosure of data;
 - loss of access to a vault;
@@ -94,13 +96,13 @@ as the law permits.
 ## 8. Support and updates
 
 - **We have no obligation to provide support, fixes or updates.**
-- The preview does not update itself. Install new previews yourself from monologvault.org or the
+- The alpha release does not update itself. Install new releases yourself from monologvault.org or the
   project's GitHub Releases page.
 - If you send us feedback, you agree that we may use it freely to improve MonoLog Vault.
 
 ## 9. Changes to these terms
 
-Later previews may come with updated terms. The terms included with the version you install apply
+Later releases may come with updated terms. The terms included with the version you install apply
 to that version.
 
 ## 10. Contact

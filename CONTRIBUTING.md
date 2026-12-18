@@ -2,15 +2,16 @@
 
 Thank you for your interest in MonoLog Vault.
 
-## During the preview, we are not accepting pull requests
+## We are not accepting pull requests yet
 
-MonoLog Vault is licensed under the PolyForm Noncommercial License, and we also offer commercial
-licenses. Accepting outside code would require every contributor to sign a Contributor License
-Agreement (CLA) first, so that their code can be offered under both. We have not set up a CLA yet,
+MonoLog Vault is free software under the GNU AGPL-3.0-or-later. Before outside code can be
+accepted, each contributor will sign a Contributor License Agreement (CLA). You keep the copyright
+in your contribution; the CLA lets the project offer the combined code under the AGPL and, where
+the AGPL does not fit someone's needs, under a separate license as well. The CLA is not set up yet,
 so **pull requests will be closed without review for now**. This is not a judgement of your work.
 
-If this changes, this file will describe the CLA and how to sign it before any pull request is
-accepted.
+When the CLA is ready, this file will describe it and how to sign it (through a bot on the pull
+request) before any pull request is accepted.
 
 ## How you can help today
 
@@ -30,7 +31,8 @@ accepted.
 
 ## Using the code
 
-You may read, run and modify the code for any noncommercial purpose under
-[`LICENSE.md`](LICENSE.md). You may also share your modified copies noncommercially, as long as
-you include the license and its `Required Notice:` line. For commercial use, see the contact
-address in `LICENSE.md`.
+You may use, study, modify and share the code for any purpose under the
+[GNU AGPL-3.0-or-later](LICENSE). When you share a copy, modified or not, keep it under the same
+license and include `LICENSE`, [`NOTICE.md`](NOTICE.md) and the source code.
+[`NOTICE.md`](NOTICE.md) has a plain-language summary. A fork needs its own name and icon: see
+[`TRADEMARKS.md`](TRADEMARKS.md).

@@ -7,13 +7,13 @@ PyInstaller cannot cross-compile: each system builds its own app, so run
 this once on Windows, once on Linux and once on a Mac. Output:
 
     dist/windows/MonoLog/MonoLog.exe     (+ _internal/), MonoLog-windows.zip (portable)
-                                          and MonoLog-Setup-<version>-preview.exe (installer)
+                                          and MonoLog-Setup-<version>-alpha.exe (installer)
     dist/linux/MonoLog/MonoLog           (+ monolog.desktop, monolog.png), and .tar.gz
     dist/macos/MonoLog.app                and MonoLog-macos.zip
 
-Every build also gets PREVIEW_TERMS.md, LICENSE.md and a freshly generated
+Every build also gets RELEASE_TERMS.md, NOTICE.md, LICENSE.txt and a freshly generated
 THIRD_PARTY_NOTICES.md next to the app (packaging/third_party_notices.py). The
-installer's 'I accept' page shows the preview terms followed by the license.
+installer's 'I accept' page shows the release terms followed by the license.
 
 Needs: requirements-dev.txt in the venv, and a working liboqs (the same one
 `import oqs` uses on this machine; it is copied into the app). The Windows
@@ -33,7 +33,11 @@ LOGO = os.path.join(ROOT, "branding", "MonoLog_Vault_Official_logo.png")   # ful
 ISS = os.path.join(HERE, "windows", "monolog.iss")
 
 sys.path.insert(0, SRC)
-from monolog import APP_NAME, APP_TITLE, COPYRIGHT, LICENSE, __version__ as VERSION  # noqa: E402
+from monolog import (APP_NAME, APP_TITLE, COPYRIGHT, LICENSE, PUBLISHER, RELEASE_CHANNEL,  # noqa: E402
+                     REPORT_URL, VERSION_LABEL, __version__ as VERSION)
+
+# "MonoLog-Setup-0.1.1-alpha.exe"; no suffix once a release is stable.
+CHANNEL_SUFFIX = f"-{RELEASE_CHANNEL.lower()}" if RELEASE_CHANNEL else ""
 
 TAG = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}[platform.system()]
 # MONOLOG_DIST overrides the output folder (e.g. while dist/ is in use by a running copy).
@@ -85,7 +89,7 @@ def make_version_file() -> str:
                     mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('040904B0', [
-      StringStruct('CompanyName', 'MonoLog Vault'),
+      StringStruct('CompanyName', '{PUBLISHER}'),
       StringStruct('FileDescription', '{APP_TITLE}'),
       StringStruct('FileVersion', '{VERSION}'),
       StringStruct('InternalName', '{APP_NAME}'),
@@ -118,7 +122,8 @@ Categories=Utility;Security;
 
 
 def legal_files(app_dir: str):
-    """LICENSE.md and THIRD_PARTY_NOTICES.md go next to the app in every build.
+    """The license (LICENSE, shipped as LICENSE.txt), NOTICE.md, the release terms and
+    THIRD_PARTY_NOTICES.md go next to the app in every build.
 
     The notices are regenerated from this build (see third_party_notices.py),
     because MIT, BSD and Apache require their texts to ship with the binaries,
@@ -131,22 +136,27 @@ def legal_files(app_dir: str):
     notices = third_party_notices.main(["--toc", toc, "--internal", internal,
                                         "--out", os.path.join(ROOT, "THIRD_PARTY_NOTICES.md")])
     dest = app_dir if TAG != "macos" else os.path.join(app_dir, "Contents", "Resources")
-    for src in (os.path.join(ROOT, "PREVIEW_TERMS.md"), os.path.join(ROOT, "LICENSE.md"), notices):
+    for src in (os.path.join(ROOT, "RELEASE_TERMS.md"), os.path.join(ROOT, "NOTICE.md"), notices):
         shutil.copy2(src, dest)
+    shutil.copy2(os.path.join(ROOT, "LICENSE"), os.path.join(dest, "LICENSE.txt"))
 
 
 def installer_terms() -> str:
-    """The one text the installer's "I accept" page shows: the preview terms, then the license.
+    """The one text the installer's "I accept" page shows: the release terms, the copyright
+    notice, then the full GNU AGPL.
 
     Inno Setup reads a .txt as UTF-8 only when it starts with a byte order mark.
     """
     path = os.path.join(WORK, "installer_terms.txt")
-    with open(os.path.join(ROOT, "PREVIEW_TERMS.md"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "RELEASE_TERMS.md"), encoding="utf-8") as f:
         terms = f.read().strip()
-    with open(os.path.join(ROOT, "LICENSE.md"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "NOTICE.md"), encoding="utf-8") as f:
+        notice = f.read().strip()
+    with open(os.path.join(ROOT, "LICENSE"), encoding="utf-8") as f:
         license_text = f.read().strip()
+    rule = "=" * 72
     with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-        f.write(f"{terms}\n\n\n{'=' * 72}\n\n{license_text}\n")
+        f.write(f"{terms}\n\n\n{rule}\n\n{notice}\n\n\n{rule}\n\n{license_text}\n")
     return path
 
 
@@ -183,14 +193,58 @@ def windows_installer(icon: str) -> str:
                          "(or pass --no-installer)")
     subprocess.run([iscc, "/Qp",
                     f"/DAppVersion={VERSION}",
+                    f"/DVersionLabel={VERSION_LABEL}",
+                    f"/DChannelSuffix={CHANNEL_SUFFIX}",
                     f"/DAppTitle={APP_TITLE}",
                     f"/DAppCopyright={COPYRIGHT}",
+                    f"/DAppPublisher={PUBLISHER}",
+                    f"/DReportUrl={REPORT_URL}",
                     f"/DSourceDir={os.path.join(DIST, APP_NAME)}",
                     f"/DOutputDir={DIST}",
                     f"/DIconFile={icon}",
                     f"/DTermsFile={installer_terms()}",
+                    # Inno signs Setup and the uninstaller itself through this named tool.
+                    *([f"/Smonolog=$q{signtool()}$q {sign_args()} $f", "/DSignBuilds"] if sign_args() else []),
                     ISS], check=True)
-    return os.path.join(DIST, f"{APP_NAME}-Setup-{VERSION}-preview.exe")
+    return os.path.join(DIST, f"{APP_NAME}-Setup-{VERSION}{CHANNEL_SUFFIX}.exe")
+
+
+# ---------------------------------------------------------------------------
+# Code signing (Windows). Off unless MONOLOG_SIGN_ARGS is set, so anyone can
+# still build from source. With it set, MonoLog.exe, the installer and the
+# uninstaller are signed with signtool, then verified.
+#
+#   MONOLOG_SIGN_ARGS  signtool arguments before the file name, for example
+#       sign /sha1 <certificate thumbprint> /fd sha256 /tr http://timestamp.sectigo.com /td sha256
+#     (a certificate on a USB token or in the Windows certificate store), or for
+#     Azure Trusted Signing:
+#       sign /v /fd sha256 /tr http://timestamp.acs.microsoft.com /td sha256 /dlib <path>\Azure.CodeSigning.Dlib.dll /dmdf <path>\metadata.json
+#   MONOLOG_SIGNTOOL   path to signtool.exe; default: the newest one in the Windows SDK.
+# See docs/CODE_SIGNING.md.
+def signtool() -> str:
+    path = os.environ.get("MONOLOG_SIGNTOOL") or shutil.which("signtool")
+    if not path:
+        import glob
+        kits = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Windows Kits", "10", "bin")
+        found = sorted(glob.glob(os.path.join(kits, "10.*", "x64", "signtool.exe")))
+        path = found[-1] if found else None
+    if not path or not os.path.isfile(path):
+        raise SystemExit("[build] MONOLOG_SIGN_ARGS is set but signtool.exe was not found. Install the Windows SDK "
+                         "(winget install Microsoft.WindowsSDK.10.0.26100) or set MONOLOG_SIGNTOOL.")
+    return path
+
+
+def sign_args():
+    return os.environ.get("MONOLOG_SIGN_ARGS", "").strip() if TAG == "windows" else ""
+
+
+def sign(path: str):
+    """Sign one file and check the signature chains to a trusted root."""
+    tool = signtool()
+    # A string command line goes to CreateProcess as-is, so the user's quoting is kept.
+    subprocess.run(f'"{tool}" {sign_args()} "{path}"', check=True)
+    subprocess.run(f'"{tool}" verify /pa /q "{path}"', check=True)
+    print(f"[build] signed: {os.path.basename(path)}")
 
 
 def checksums(paths) -> str:
@@ -226,6 +280,10 @@ def main():
                               "--distpath", DIST, "--workpath", WORK])
     app_dir = os.path.join(DIST, f"{APP_NAME}.app" if TAG == "macos" else APP_NAME)
     legal_files(app_dir)
+    if sign_args():
+        sign(os.path.join(app_dir, f"{APP_NAME}.exe"))      # before it goes into the zip and the installer
+    elif TAG == "windows":
+        print("[build] not code-signed (MONOLOG_SIGN_ARGS is not set)")
     if TAG == "linux":
         linux_extras(os.path.join(DIST, APP_NAME), icon)
     if TAG == "macos":

@@ -10,7 +10,7 @@ Rules this file keeps:
 * Services start and stop through cli.start_vault_services /
   cli.stop_vault_services.
 
-Adapters (the only places this preview departs from a straight CLI call):
+Adapters (the only places the desktop app departs from a straight CLI call):
   boot_services()     installs GuiTransferProgress and the NetworkWorker UI
                       callbacks before cli.start_vault_services() starts the
                       listener, so no tqdm bar and no input() fallback.
@@ -36,7 +36,7 @@ import time
 import traceback
 
 import portalocker
-from PySide6.QtCore import QEvent, QObject, QTimer, QUrl
+from PySide6.QtCore import QEvent, QMimeData, QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog
 
@@ -50,7 +50,7 @@ from monolog.system import LocalOpcodes
 from monolog.system.ghostfile import GhostFileIO
 from monolog.vaultmap import VaultDatabase
 
-from monolog.gui import dialogs
+from monolog.gui import dialogs, editing
 from monolog.gui.workers import GuiTransferProgress, TaskRunner, UiCallbackBridge
 
 # ~/MonoLog/Vaults when installed, <repo>/Vaults in a source checkout (see paths.py).
@@ -169,18 +169,55 @@ def vault_file(name: str) -> str:
 LIBRARY_FILE = ".monolog_home.json"     # inside Vaults/ (git-ignored; ~/MonoLog/Vaults when packaged)
 
 
+ZOOM_LEVELS = (0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)
+
+SHORTCUTS = (
+    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy, cut and paste files inside the vault"),
+    ("Ctrl+V", "Paste files copied in File Explorer: they are ingested"),
+    ("Ctrl + / Ctrl - / Ctrl 0", "Zoom the file list in, out, or back to 100%"),
+    ("Ctrl + mouse wheel", "Zoom the file list"),
+    ("Ctrl+F", "Search this vault"),
+    ("F2", "Rename"),
+    ("Delete", "Move to the Recycle Bin"),
+    ("Enter", "Open the file or folder"),
+    ("Backspace", "Go up one folder"),
+    ("F5", "Refresh"),
+    ("Alt", "Show key tips; press a letter to use a tab or button, Esc to step back"),
+    ("F1", "This list"),
+)
+
+
+def copy_name(path: str, taken) -> str:
+    """'/a/report.pdf' -> '/a/report - Copy.pdf', then ' - Copy (2)' and so on."""
+    if path not in taken:
+        return path
+    head, _, name = path.rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem:
+        stem, ext = name, ""
+    ext = "." + ext if ext else ""
+    n = 1
+    while True:
+        candidate = f"{head}/{stem} - Copy{'' if n == 1 else f' ({n})'}{ext}"
+        if candidate not in taken:
+            return candidate
+        n += 1
+
+
 def library_path() -> str:
     return os.path.join(VAULTS_DIR, LIBRARY_FILE)
 
 
 def load_library() -> dict:
-    lib = {"known": [], "hidden": [], "view": "grid"}
+    lib = {"known": [], "hidden": [], "view": "grid", "zoom": 1.0}
     try:
         with open(library_path(), encoding="utf-8") as f:
             data = json.load(f)
         lib["known"] = [p for p in data.get("known", []) if isinstance(p, str)]
         lib["hidden"] = [p for p in data.get("hidden", []) if isinstance(p, str)]
         lib["view"] = "list" if data.get("view") == "list" else "grid"
+        zoom = data.get("zoom", 1.0)
+        lib["zoom"] = zoom if isinstance(zoom, (int, float)) and zoom in ZOOM_LEVELS else 1.0
     except (OSError, ValueError, AttributeError):
         pass
     return lib
@@ -974,6 +1011,8 @@ class VaultController(QObject):
         self._card_held = {}             # card -> (last state, monotonic time it was last live)
         self._library = load_library()
         self._unlock_dialog = None
+        self._edit_busy = False              # a Cut / Copy paste is running
+        self._clip = None                    # Cut / Copy: {"token", "mode", "vault", "entries", "folders"}
 
         self.bridge.pinRequested.connect(self._on_pin_requested)
         self.bridge.pinDisplayed.connect(self._on_pin_displayed)
@@ -1002,6 +1041,7 @@ class VaultController(QObject):
         QApplication.instance().installEventFilter(self)
         self._connect_window()
         window.shutdown_handler = self.shutdown_and_close
+        window.vault.explorer.set_zoom(self._library["zoom"])
         self.reload_vault_list()
 
     # -- wiring ----------------------------------------------------------------
@@ -1045,6 +1085,12 @@ class VaultController(QObject):
         w.peerActionRequested.connect(self.peer_action)
         w.trustedActionRequested.connect(self.trusted_action)
         w.activity.connect(self._touch)
+        w.copyRequested.connect(lambda: self.clip_selection("copy"))
+        w.cutRequested.connect(lambda: self.clip_selection("cut"))
+        w.pasteRequested.connect(self.paste)
+        w.zoomRequested.connect(self.zoom)
+        w.shortcutsRequested.connect(self.show_shortcuts)
+        w.aboutRequested.connect(lambda: dialogs.AboutDialog(self.w).exec())
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel):
@@ -1246,6 +1292,7 @@ class VaultController(QObject):
         self._peers = []
         self._peer_busy = {}
         self._job = None
+        self._edit_busy = False
         self._touch()
         ex = self.w.vault.explorer
         ex.search.blockSignals(True)
@@ -1447,6 +1494,7 @@ class VaultController(QObject):
         self._preview_key = None
         self._peers = []
         self._peer_busy = {}
+        self._drop_clip()
         ex = self.w.vault.explorer
         ex.set_preview(None)
         ex.set_rows([], keep_selection=False)
@@ -1940,7 +1988,7 @@ class VaultController(QObject):
             if not self._live(manager):
                 return
             self.refresh_files()
-            self.w.vault.status.set_left([f"Deleted {ok} file(s)"])
+            self.notify(f"Deleted {ok} file(s). File > Restore Deleted Files… brings them back.")
             if failed:
                 self.inform("Delete finished with errors", f"{failed} file(s) could not be deleted. "
                             "The console has the details.", danger=True)
@@ -2011,6 +2059,117 @@ class VaultController(QObject):
                                 self.refresh_files(), self.notify(f"Renamed {n} file(s): {old_dir} -> {new_dir}")))
 
         self.vault_task(plan_rename_folder, manager, old_dir, new_dir, on_done=planned)
+
+    # -- Cut / Copy / Paste (Ctrl+X / Ctrl+C / Ctrl+V) -----------------------------
+    def clip_selection(self, mode: str):
+        """Remembers the selection inside MonoLog. The system clipboard only gets
+        a random token that says "MonoLog has something": no file names leave
+        the app, so other programs never see what is in the vault."""
+        sel = self._selection()
+        if self.manager is None or not sel:
+            return
+        entries = [(u, rel) for u, _t, _p, rel in self._files_under(sel)]
+        if not entries:
+            return self.notify("There are no files in that selection")
+        token = os.urandom(16).hex()
+        self._clip = {"token": token, "mode": mode, "vault": self.vault_path, "entries": entries,
+                      "folders": [p["path"] for p in sel if p["kind"] == "folder"]}
+        data = QMimeData()
+        data.setData(editing.MIME_TYPE, token.encode("ascii"))
+        QApplication.clipboard().setMimeData(data)
+        n = len(entries)
+        self.notify(f"{'Cut' if mode == 'cut' else 'Copied'} {n} file{'s' if n != 1 else ''}. "
+                    "Press Ctrl+V in the folder to paste.")
+
+    def _drop_clip(self):
+        clip, self._clip = self._clip, None
+        if clip is None:
+            return
+        board = QApplication.clipboard()
+        data = board.mimeData()
+        if data is not None and data.hasFormat(editing.MIME_TYPE) and \
+                bytes(data.data(editing.MIME_TYPE)).decode("ascii", "replace") == clip["token"]:
+            board.clear()
+
+    def paste(self):
+        manager = self.manager
+        if manager is None or self._shutting_down:
+            return
+        data = QApplication.clipboard().mimeData()
+        clip = self._clip
+        if data is not None and data.hasFormat(editing.MIME_TYPE):
+            token = bytes(data.data(editing.MIME_TYPE)).decode("ascii", "replace")
+            if clip and clip["token"] == token and same_path(clip["vault"], self.vault_path):
+                return self._paste_internal(manager, clip)
+            return self.notify("Those files were cut or copied in another vault or window; "
+                               "use Export and Ingest to move files between vaults")
+        if data is not None and data.hasUrls():
+            paths = [u.toLocalFile() for u in data.urls() if u.isLocalFile()]
+            if paths:
+                return self.ingest_paths(paths)
+        self.notify("Nothing to paste")
+
+    def _paste_internal(self, manager, clip):
+        folder = self.folder
+        if clip["mode"] == "cut" and any(folder.startswith(f) for f in clip["folders"]):
+            return self.inform("Paste", "A folder cannot be moved inside itself.", danger=True)
+        targets = [(u, VaultDatabase._normalize_paths(folder + rel)[0]) for u, rel in clip["entries"]]
+        too_long = sum(1 for _u, t in targets if not cli.fits_path_limit(t))
+        if too_long:
+            return self.inform("Paste", f"{too_long} path(s) would be longer than "
+                               f"{VaultDatabase.MAX_PATH_BYTES} bytes. Nothing was pasted.", danger=True)
+        if clip["mode"] == "cut":
+            self._clip = None
+            QApplication.clipboard().clear()
+            self._run_edit(editing.run_moves, targets,
+                           lambda r: f"Moved {len(r)} file{'s' if len(r) != 1 else ''} to {folder}")
+            return
+        taken = {f["path"] for f in self.snapshot}
+        copies = []
+        for uuid, target in targets:
+            target = copy_name(target, taken)
+            taken.add(target)
+            copies.append((uuid, target))
+        self._run_edit(editing.run_copies, copies,
+                       lambda r: f"Pasted {len(r)} cop{'ies' if len(r) != 1 else 'y'} into {folder}")
+
+    def _run_edit(self, fn, arg, message):
+        manager = self.manager
+        if self._edit_busy:
+            return self.notify("Still working on the last paste…")
+        self._edit_busy = True
+
+        def done(result):
+            self._edit_busy = False
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.notify(message(result))
+
+        def failed(msg, tb):
+            self._edit_busy = False
+            self._task_failed(msg, tb)
+
+        self.vault_task(fn, manager, arg, on_done=done, on_error=failed)
+
+    # -- Zoom (Ctrl + / Ctrl - / Ctrl 0) -------------------------------------------
+    def zoom(self, step: int):
+        current = self._library.get("zoom", 1.0)
+        i = ZOOM_LEVELS.index(current) if current in ZOOM_LEVELS else ZOOM_LEVELS.index(1.0)
+        i = ZOOM_LEVELS.index(1.0) if step == 0 else max(0, min(len(ZOOM_LEVELS) - 1, i + step))
+        level = ZOOM_LEVELS[i]
+        if level != current:
+            self._library["zoom"] = level
+            self.w.vault.explorer.set_zoom(level)
+            self._save_library()
+        self.notify(f"Zoom {round(level * 100)}%", seconds=3)
+
+    def show_shortcuts(self):
+        width = max(len(k) for k, _ in SHORTCUTS)
+        text = "\n".join(f"{k.ljust(width)}    {v}" for k, v in SHORTCUTS)
+        dlg = dialogs.MessageDialog(self.w, "Keyboard Shortcuts", "Shortcuts that work in MonoLog:",
+                                    details=text)
+        dlg.exec()
 
     # -- vault maintenance (File menu / Organize group) ------------------------
     def change_password(self):

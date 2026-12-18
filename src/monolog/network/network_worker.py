@@ -820,7 +820,8 @@ class NetworkWorker:
                     file_size = struct.unpack(">Q", file_size_bytes)[0]
                     transport.send_message(Opcodes.ACQ_OK)
 
-                    received_tmp_path = os.path.join(self.dir, f"received_{peer_name.replace(' ', '_')}.tmp")
+                    safe_name = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in peer_name)[:40]
+                    received_tmp_path = os.path.join(self.dir, f"received_{safe_name}_{os.urandom(4).hex()}.tmp")
                     
                     print(f"[*] Downloading {file_size / (1024*1024):.1f} MB Vault from {peer_name}...")
                     

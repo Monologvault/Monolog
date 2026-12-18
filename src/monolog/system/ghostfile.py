@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import subprocess
+from monolog.secure_erase import shred_file
 
 class GhostFileIO:
     def __init__(self):
@@ -24,16 +25,8 @@ class GhostFileIO:
 
 
     def secure_shred(self, path):
-        if not os.path.exists(path):
-            return False
-        else:
-            filesize = os.path.getsize(path)
-            with open(path, 'r+b') as tmp:
-                for i in range(0, filesize, self.writechunk):
-                    bytes_to_write  = min(self.writechunk, filesize - tmp.tell())
-                    tmp.write(b'\x00' * bytes_to_write)
-                os.fsync(tmp.fileno())
-            os.remove(path)
+        """Zero the decrypted copy on disk, then delete it (see secure_erase.shred_file)."""
+        return shred_file(path)
 
     def wipe_session(self):
         for path in self.tempdir.rglob('*'):

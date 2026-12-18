@@ -1,0 +1,12 @@
+# Weekly pull requests when a pinned dependency or a CI action has a new release,
+# so security fixes in Python packages are noticed (SECURITY.md, D2).
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

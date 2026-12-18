@@ -13,21 +13,34 @@
 ;
 ; If MonoLog is already installed, Setup does not install over it. It offers:
 ; Close (quit Setup), Uninstall (run the installed uninstaller), or Report a
-; problem (an email to admin@monologvault.org).
+; problem (opens the Contact page on monologvault.org).
 ;
 ; Uninstalling removes everything MonoLog keeps on this device except vaults
 ; (.scaf) and their sync ledgers: it runs "MonoLog.exe --purge-local-data"
 ; (monolog/cleanup.py) first, then deletes the program folder.
-#define ReportEmail "admin@monologvault.org"
+#ifndef ReportUrl
+  #define ReportUrl "https://monologvault.org/contact/#report"
+#endif
+#ifndef AppPublisher
+  #define AppPublisher "Varun Panicker"
+#endif
 
 #ifndef SourceDir
   #error "Run packaging/build.py: it passes /DSourceDir and the other settings."
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
+#endif
+; "0.1.1 (Alpha)": how the version is written everywhere people see it.
+#ifndef VersionLabel
+  #define VersionLabel AppVersion
+#endif
+; Added to the installer's file name: MonoLog-Setup-0.1.1-alpha.exe
+#ifndef ChannelSuffix
+  #define ChannelSuffix ""
 #endif
 #ifndef AppTitle
-  #define AppTitle "MonoLog - Experimental Preview Build"
+  #define AppTitle "MonoLog Vault (Alpha)"
 #endif
 #define AppName "MonoLog"
 #define AppExe "MonoLog.exe"
@@ -41,8 +54,8 @@
 AppId={{62E70633-B6DB-4BA8-9533-CE9C461C56A3}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName={#AppTitle} {#AppVersion}
-AppPublisher=MonoLog Vault
+AppVerName=MonoLog Vault {#VersionLabel}
+AppPublisher={#AppPublisher}
 AppPublisherURL=https://monologvault.org
 AppSupportURL=https://monologvault.org
 AppUpdatesURL=https://monologvault.org
@@ -55,19 +68,20 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#OutputDir}
-OutputBaseFilename={#AppName}-Setup-{#AppVersion}-preview
+OutputBaseFilename={#AppName}-Setup-{#AppVersion}{#ChannelSuffix}
 SetupIconFile={#IconFile}
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppTitle}
-; The "I accept" page shows the Experimental Preview Terms and Conditions
-; followed by the PolyForm license (PolyForm grants its license only to those
-; who agree to its terms). build.py joins PREVIEW_TERMS.md and LICENSE.md
-; into one file and passes it as /DTermsFile.
+; The "I accept" page shows the Alpha Release Terms and Conditions, the
+; copyright notice and the GNU AGPL. build.py joins RELEASE_TERMS.md,
+; NOTICE.md and LICENSE into one file and passes it as /DTermsFile.
+; (The AGPL itself needs no acceptance to run the program; the page is
+; there so people read the warnings before installing.)
 #ifndef TermsFile
   #error "Run packaging/build.py: it passes /DTermsFile."
 #endif
 LicenseFile={#TermsFile}
-InfoBeforeFile=preview_notice.txt
+InfoBeforeFile=release_notice.txt
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
@@ -77,6 +91,13 @@ RestartApplications=no
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName={#AppTitle}
 VersionInfoDescription={#AppTitle} Setup
+; Code signing: build.py passes /DSignBuilds and /Smonolog=<signtool command>
+; when MONOLOG_SIGN_ARGS is set. Inno then signs Setup and the uninstaller.
+#ifdef SignBuilds
+SignTool=monolog
+SignedUninstaller=yes
+#endif
+VersionInfoCompany={#AppPublisher}
 #ifdef AppCopyright
 VersionInfoCopyright={#AppCopyright}
 AppCopyright={#AppCopyright}
@@ -87,8 +108,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 WizardLicense=Terms and Conditions
-LicenseLabel=Please read the Experimental Preview Terms and Conditions and the license before continuing.
-LicenseLabel3=This is an experimental preview that has not been independently security-audited. You must accept these terms and the license to install it.
+LicenseLabel=Please read the Alpha Release Terms and Conditions and the license before continuing.
+LicenseLabel3=This is an alpha release that has not been independently security-audited. You must accept these terms and the license to install it.
 LicenseAccepted=I &accept the terms and conditions
 LicenseNotAccepted=I &do not accept the terms and conditions
 
@@ -163,7 +184,7 @@ begin
     Msg.Height := ScaleY(60);
     Msg.Caption := '{#AppTitle} is already installed on this computer.' + #13#10#13#10 +
       'Choose Uninstall to remove it (your vaults and their sync ledgers are kept), ' +
-      'Report a problem to email us, or Close to leave it as it is.';
+      'Report a problem to open the MonoLog Vault contact page, or Close to leave it as it is.';
 
     W := ScaleX(130);
     BtnClose := TNewButton.Create(Form);
@@ -211,9 +232,7 @@ begin
          if not Exec(Uninstaller, '', '', SW_SHOW, ewWaitUntilTerminated, Code) then
            MsgBox('The uninstaller could not be started: ' + SysErrorMessage(Code), mbError, MB_OK);
        end;
-    ChoiceReport: ShellExec('open',
-         'mailto:{#ReportEmail}?subject=' + '{#AppName}%20{#AppVersion}%20preview%20-%20problem%20report',
-         '', '', SW_SHOWNORMAL, ewNoWait, Code);
+    ChoiceReport: ShellExec('open', '{#ReportUrl}', '', '', SW_SHOWNORMAL, ewNoWait, Code);
   end;
 end;
 

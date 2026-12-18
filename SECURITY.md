@@ -1,10 +1,13 @@
 # Security policy
 
-> **Preview build. Not independently security-audited. Don't use it as the only copy of important
+> **Alpha release. Not independently security-audited. Don't use it as the only copy of important
 > data.**
 >
-> MonoLog is experimental. Known weaknesses are listed openly below, and some of them are serious.
+> MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
+>
+> This file describes **MonoLog Vault 0.1.1 (Alpha)**. The known issues of every release,
+> including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
 
@@ -41,13 +44,13 @@ report is still welcome if you find a new way to exploit one of them, or a way t
 
 ## Supported versions
 
-Only the **latest preview release** receives fixes. The file format and the sync protocol may
-change between previews.
+Only the **latest alpha release** receives fixes. The file format and the sync protocol may
+change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.x preview (latest) | Yes |
-| Anything older | No |
+| 0.1.1 (Alpha), the latest release | Yes |
+| 0.1.0 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -70,7 +73,7 @@ change between previews.
 
 ## Known issues
 
-These are open. Every item is described in detail, with file and function names, in
+These are open in 0.1.1 (Alpha). Every item is described in detail, with file and function names, in
 [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
 - **Observed** means it happened in our tests.
 - **Possible** means it is present in the code but has not been exercised.
@@ -90,7 +93,7 @@ These are open. Every item is described in detail, with file and function names,
 |---|---|---|
 | H1 | **The sync after re-pairing an existing vault is not encrypted in transit.** File names, folder names, timestamps and sizes travel in cleartext. File contents stay encrypted. | Possible |
 | H2 | **The pairing PIN is fixed for each pair of devices,** with no fresh randomness and no commitment. Keys can be searched offline against it. | Possible |
-| H3 | **Only one side of a pairing checks the PIN.** The other device's name is also used in a temporary file path without cleaning, so a crafted name can write outside the temp folder. | Possible |
+| H3 | **Only one side of a pairing checks the PIN.** In 0.1.0 the other device's name was also used in a temporary file path without cleaning; that part is fixed in 0.1.1. | Possible |
 | H4 | **The vault-ownership proof can be replayed.** It is not tied to the session. | Possible |
 | H5 | **Errors during pairing and sync are swallowed,** so the CLI can report success after a failure. | Observed (mitigated in GUI) |
 | H6 | **The device identity key is silently regenerated after any error loading it,** which drops trust with every paired device. | Possible |
@@ -102,7 +105,7 @@ These are open. Every item is described in detail, with file and function names,
 | # | Issue | Seen |
 |---|---|---|
 | M1 | **The trusted-devices database is unencrypted and unauthenticated, in the temp folder.** On Linux that folder is shared, and on any system temp cleaners can delete it. | Possible |
-| M2 | **Plaintext temporary copies.** Files opened in Ghost Mode, plus the transit files written during clone and re-key, are plaintext on disk. Overwriting them does not reliably erase them on SSDs. | Observed (by design for Ghost Mode) |
+| M2 | **Plaintext Ghost Mode copies.** A file opened in Ghost Mode is decrypted to a real file so that other apps can open it. MonoLog overwrites it with zeros, flushes it to the drive and deletes it afterwards. That erases it on a hard disk, but not reliably on SSDs, copy-on-write filesystems, snapshots or cloud-synced folders (see [Erasing files](#erasing-files)). The temporary files written during clone and re-key hold only ciphertext. | Observed (by design) |
 | M3 | **The device keeps advertising "pairable" on the network after Pairing Mode is turned off.** | Observed |
 | M4 | **Network discovery broadcasts the computer's hostname, a stable device identifier and the port** to everyone on the network, including public Wi-Fi. | Observed |
 | M5 | **The listening port can be taken over or blocked by other software.** | Observed (mitigated in GUI) |
@@ -122,7 +125,7 @@ These are open. Every item is described in detail, with file and function names,
 | L2 | **The device-limit check counts devices per vault,** but other checks look at the devices of all vaults. |
 | L3 | **Compromised devices are not flagged in device lists.** The CLI's device lists cannot show which devices are marked compromised. |
 | L4 | **The 4-digit PIN adds almost no strength.** Real protection comes from the master password. |
-| L5 | **Secrets in memory cannot be reliably wiped.** See [Python memory limitations](#python-memory-limitations). |
+| L5 | **Secrets in memory are wiped only on a best-effort basis.** MonoLog zeroes the copies it owns, but not every copy is reachable. See [Python memory limitations](#python-memory-limitations). |
 | L6 | **Shutdown ordering.** The background writer does not drain its queue when it stops, and the auto-sync daemon can start twice. |
 | L7 | **The lock file is emptied before the lock is taken.** |
 | L8 | **Library versions are not checked.** The versions of liboqs on the two paired devices are not compared. |
@@ -133,7 +136,7 @@ These are open. Every item is described in detail, with file and function names,
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed.** Windows SmartScreen will warn about them. Download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 and 0.1.1). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
 | D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
 | D3 | **The bundled liboqs is built locally and cannot yet be traced to its exact source.** The 0.1.0 build ships a liboqs that reports version 0.15.0, but the source checkout on the build machine was at 0.14.0. Release builds should compile liboqs from a pinned, verified tag. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |
@@ -148,65 +151,77 @@ These are open. Every item is described in detail, with file and function names,
 
 ## Python memory limitations
 
-MonoLog is written in Python. Python gives a program **no reliable way to erase a secret from
-memory** once it has been used. We know this, and it is not fixed. Fixing it properly means moving
-all key handling into a native component (see the end of this section). This section explains
-exactly where secrets can remain.
+MonoLog is written in Python, and Python does not manage memory with secrets in mind. That does not
+mean nothing can be erased: MonoLog wipes what it can reach, and this section says exactly what that
+is and what is still out of reach.
 
-**Why Python cannot wipe secrets:**
+**What MonoLog erases:**
 
-1. **`str` and `bytes` cannot be changed after they are created.** There is no supported way to
-   overwrite one. Writing `password = b""` or `del password` only drops a reference. The old
-   bytes stay in memory until the allocator happens to reuse that spot. Only `bytearray` can be
-   zeroed in place.
-2. **Freed memory is not cleared.** When CPython frees an object, its memory goes back to the
-   allocator untouched, and the contents remain readable until something else overwrites them.
-   When that happens is unpredictable. An object caught in a reference cycle waits for the
-   garbage collector. An exception keeps every frame in its traceback alive, and with them every
-   local variable, including passwords and keys.
-3. **Converting a secret copies it.** Every `.encode()`, `bytes(...)`, `bytearray(...)`, slice or
-   base64 step creates a new object. Wiping the last copy does nothing to the earlier ones.
-4. **Libraries keep their own copies.** `cryptography`/OpenSSL and liboqs hold keys in their own
-   memory, which Python code cannot reach.
-5. **Memory is not locked.** Python cannot keep its heap out of the page file. So any of the
-   above can be written to disk:
-   - in `pagefile.sys`;
-   - in `hiberfil.sys`, when the computer sleeps or hibernates;
-   - in a crash dump. MonoLog does not turn off Windows Error Reporting dumps.
+| What | How |
+|---|---|
+| **Master password and PIN, as bytes** | `MfaKdf.derive` zeroes the encoded bytes in place once Argon2id has run (`monolog/secure_erase.py`, `wipe`). |
+| **Intermediate Argon2id output** (the PIN-derived salt) | Zeroed in place after use. |
+| **Key-encryption key (KEK) and data key (DEK)** | Kept only as `bytearray`s. They are locked out of the page file where the OS allows it (`VirtualLock`/`mlock`) and zeroed when the vault locks. The raw `bytes` they were made from (the Argon2id output and the decrypted DEK) are zeroed straight away. |
+| **Clone and re-key keys** | Held in `bytearray`s and zeroed when done (`orchestrator/surgeon.py`). |
+| **Decrypted image previews** | The final buffer is zeroed after Qt decodes it. |
+| **Ghost Mode files on disk** | Overwritten with zeros, flushed, renamed and deleted (see [Erasing files](#erasing-files)). |
 
-**Where this applies in MonoLog today:**
+Wiping a `bytes` object works by writing into the object's own buffer. That is specific to CPython
+(the interpreter MonoLog ships with), and MonoLog only does it to objects it created itself and that
+nothing else refers to.
 
-| What | Where it lingers | Wiped? |
-|---|---|---|
-| **Master password and PIN** | As a Python `str` from the dialog or the CLI. Then as `bytes` after `.encode()` in `MfaKdf.derive` (`crypto_core/kdf.py`). The "clearing" there (`master_password = b""`) only rebinds a name. The Qt text field also keeps its own copy until the dialog closes. | **No** |
-| **Key-encryption key (KEK)** | Argon2id returns `bytes`. They are kept as `MfaKdf.hash` and copied into `manager.kek_hash`, a `bytearray` (`orchestrator/manager.py`). The desktop app's password check makes more temporary `bytes` copies (`gui/controller.py`, `run_change_password`). | **Only the `bytearray` copy**, when the vault is locked |
-| **Data key (DEK)** | AES-GCM decrypts it as `bytes`, which are then copied into `manager.dek`, a `bytearray`. Every `AesGcm(...)` object also hands the key to `cryptography`, which keeps its own copy and an expanded AES key schedule. A new `AesGcm` object is made for every decrypt, export, preview and sync. | **Only `manager.dek`**, on lock. The library-held copies are not wiped by MonoLog. |
-| **Device identity private key (ML-DSA-65)** | Several copies along the way: base64 `str` chunks from the OS keyring, the joined `str`, decoded `bytes`, a `bytearray`, another `bytes` copy passed to liboqs, and liboqs-python's own buffer (`system/keyring_pass.py`, `crypto_core/pqc.py`). | **One `bytearray` copy** only. liboqs-python cleans its own buffer when the object is freed, but the Python-side copies stay. |
-| **Pairing and clone shared secrets (ML-KEM)** | The shared secret arrives from liboqs as `bytes` and is copied into a `bytearray`. | **No** |
-| **Decrypted file contents** | Each 2 MiB chunk comes back from AES-GCM as `bytes`. This happens in export, Ghost Mode, sync and re-key. Image previews collect chunks into a `bytearray` that is zeroed after Qt decodes it. But the `bytearray` reallocates as it grows, and the old buffers are freed without wiping. Qt's decoded pixels live in Qt's own memory. | **Partly** (the final preview buffer) |
-| **Vault metadata** (file names, folders, sizes) | The decrypted map, the in-memory SQLite index and Python strings. These stay alive while the vault is open. | **No** (the index is closed on lock) |
+**What is still out of reach, and why:**
+
+1. **Copies made before MonoLog gets the secret.** The password is typed into a Qt text field. Qt
+   keeps it as a `QString`, Python receives it as a `str`, and both are freed without being cleared.
+   Python `str` objects cannot be wiped safely, because the interpreter may share them.
+2. **Copies inside libraries.** `cryptography` (OpenSSL) and liboqs copy keys into their own memory.
+   OpenSSL clears its cipher contexts when they are freed, and liboqs clears its secret keys, but
+   MonoLog cannot check or control either.
+3. **Freed memory that held plaintext.** Every 2 MiB chunk decrypted during export, Ghost Mode,
+   sync and re-key comes back from the library as `bytes`, and growing buffers reallocate. The old
+   memory goes back to the allocator uncleared, and stays readable until it is reused.
+4. **Everything not locked can be paged out.** Only the KEK and DEK are page-locked. Anything else
+   can be written to `pagefile.sys`, to `hiberfil.sys` when the computer hibernates, or into a crash
+   dump.
+5. **Vault metadata** (file names, folders, sizes) stays in Python objects and in the in-memory
+   SQLite index while the vault is open. The index is closed when the vault locks.
 
 **What this means in practice:**
 - **While MonoLog is open,** and for an unpredictable time after a vault is locked, anything able
-  to read MonoLog's memory may find passwords, keys and file contents. That includes:
-  - malware running as you;
-  - an administrator;
-  - a debugger;
-  - a memory dump.
-- **After a crash, sleep or hibernation,** the same data may also be on disk.
+  to read MonoLog's memory may find the password, file contents and metadata. That includes malware
+  running as you, an administrator, a debugger or a memory dump. Attacks that need that level of
+  access are out of scope (see [Scope](#scope)).
+- **After a crash or hibernation,** some of the same data may also be on disk.
+
+<a id="erasing-files"></a>
+**Erasing files.** Zeroing a file is easy: open it with `r+b`, write zeros over every byte, flush,
+`fsync`, then delete it. MonoLog does exactly that, and renames the file first so its name is not
+left behind either (`secure_erase.shred_file`). What overwriting cannot promise is that the *old*
+bytes are gone from the drive:
+- **SSDs and flash drives** never overwrite in place. The drive writes the zeros to fresh flash
+  cells and only marks the old cells as unused. Those cells keep their contents until the drive
+  erases them internally, and the operating system cannot reach them.
+- **Copy-on-write filesystems** (APFS on macOS, Btrfs, ZFS) also write the zeros somewhere new.
+- **Snapshots and backups** keep their own copies: Volume Shadow Copies and System Restore, Time
+  Machine, and any cloud-synced folder (OneDrive, Dropbox, iCloud) the file was in.
+
+On a hard disk with NTFS or ext4 the overwrite does destroy the contents. On any other drive, the
+only reliable protection is **full-disk encryption** (BitLocker, FileVault, LUKS), which keeps those
+leftover blocks encrypted too. This is why MonoLog never writes vault contents to disk unencrypted,
+except for a Ghost Mode file you explicitly open.
 
 **What you can do now:**
-- **Turn on full-disk encryption (BitLocker or device encryption).** It also encrypts the page
-  file and the hibernation file.
+- **Turn on full-disk encryption** (BitLocker or device encryption on Windows). It also encrypts the
+  page file, the hibernation file and any leftover blocks on an SSD.
 - **Lock vaults and close MonoLog when you are done.** Restarting the computer clears its memory.
 - **Don't run MonoLog on a computer you suspect is compromised.**
 
-**What a real fix needs.** The keys and the key derivation have to move into a small native
-component, written in Rust or C, that:
-- allocates secrets in locked, guarded memory (`VirtualLock`/`mlock`, as libsodium's
-  `sodium_malloc` does);
-- wipes them with `SecureZeroMemory`/`explicit_bzero`;
+**What would close the remaining gaps.** Key derivation and all key handling would move into a small
+native component, written in Rust or C, that:
+- keeps every secret in locked, guarded memory (as libsodium's `sodium_malloc` does);
+- wipes it with `SecureZeroMemory`/`explicit_bzero`;
 - gives Python only opaque handles, never the key bytes.
 
-The password field would also need a custom widget that keeps its text in such memory. We plan
-this, but it is not in the preview.
+The password field would also need a custom widget that keeps its text in that memory. This is
+planned but not in this release.

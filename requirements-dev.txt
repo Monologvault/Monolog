@@ -1,4 +1,5 @@
-# Everything needed to build the desktop app and its installer (packaging/build.py).
+# Everything needed to build the desktop app and its installer (packaging/build.py) and run the tests.
 -r requirements.txt
 pyinstaller==6.22.3
 pillow==12.2.0
+pytest==8.3.4

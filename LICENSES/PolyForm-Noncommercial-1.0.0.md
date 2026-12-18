@@ -1,6 +1,12 @@
-# License
+> **Licensing history.** This is the license that MonoLog Vault **0.1.0 (Alpha)** was released
+> under, kept here for the record. From **0.1.1 (Alpha)** on, MonoLog Vault is licensed under the
+> GNU Affero General Public License, version 3 or later: see [`LICENSE`](../LICENSE) and
+> [`NOTICE.md`](../NOTICE.md). A copy of 0.1.0 you already have keeps the license it came with;
+> the same code is also available under the AGPL as part of 0.1.1 and later.
 
-MonoLog Vault is **source-available** under the **PolyForm Noncommercial License 1.0.0**. The full
+# License (MonoLog Vault 0.1.0)
+
+MonoLog Vault 0.1.0 is **source-available** under the **PolyForm Noncommercial License 1.0.0**. The full
 text follows below, and that text is what governs.
 
 **Noncommercial use is free.** The license lets you use, study, copy, modify and share MonoLog Vault for
@@ -17,11 +23,11 @@ sell it, or build it into a commercial product or service, email
 (Python, Qt/PySide6, cryptography, liboqs and others). Each one keeps its own license, listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). This license covers only MonoLog Vault's own code.
 
-**No warranty.** MonoLog Vault is an experimental preview. It has not been independently
+**No warranty.** MonoLog Vault is an alpha release. It has not been independently
 security-audited. Do not use it as the only copy of important data. See
 [`SECURITY.md`](SECURITY.md) for known issues and how to report a vulnerability.
 
-Required Notice: Copyright 2026 Admin (https://monologvault.org)
+Required Notice: Copyright 2026 Varun Panicker (https://monologvault.org)
 
 ---
 

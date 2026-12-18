@@ -437,6 +437,36 @@ class MessageDialog(SheetDialog):
         ok.setDefault(True)
 
 
+class AboutDialog(SheetDialog):
+    """Version, copyright, license and where the source is (the AGPL's "Appropriate Legal Notices")."""
+
+    def __init__(self, parent):
+        from monolog import COPYRIGHT, SOURCE_URL, VERSION_LABEL, WEBSITE
+        super().__init__(parent, f"MonoLog Vault {VERSION_LABEL}", width=480)
+        self.add_text(f"{COPYRIGHT}\n{WEBSITE}", gap_after=12)
+        self.add_text("MonoLog Vault is free software: you can redistribute it and/or modify it under the "
+                      "terms of the GNU Affero General Public License, version 3 or (at your option) any "
+                      "later version.", gap_after=8)
+        self.add_text("It comes with ABSOLUTELY NO WARRANTY. This is an alpha release that has not been "
+                      "independently security-audited: keep your own copies of important files.", gap_after=8)
+        self.add_text(f"Source code: {SOURCE_URL}\nThe license (LICENSE.txt), NOTICE.md and the licenses of "
+                      "bundled components (THIRD_PARTY_NOTICES.md) are in the folder MonoLog is installed in.",
+                      "dialogSubtitle", gap_after=0)
+        source = self.add_button("Source code", left=True)
+        source.clicked.connect(lambda: self._open(SOURCE_URL))
+        site = self.add_button("Website", left=True)
+        site.clicked.connect(lambda: self._open(WEBSITE))
+        ok = self.add_button("OK", "primary")
+        ok.clicked.connect(self.accept)
+        ok.setDefault(True)
+
+    @staticmethod
+    def _open(url):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl(url))
+
+
 class ChoiceDialog(SheetDialog):
     """Buttons map to keys; result() of choose() is the key or None."""
 

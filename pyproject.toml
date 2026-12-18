@@ -7,9 +7,15 @@ name = "monolog-vault"
 dynamic = ["version"]
 description = "Encrypted .scaf vaults with post-quantum peer-to-peer sync"
 readme = "README.md"
-license = "PolyForm-Noncommercial-1.0.0"
-license-files = ["LICENSE.md"]
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE.md"]
 requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security :: Cryptography",
+]
 dependencies = [
     "liboqs-python>=0.15",
     "cryptography>=42",
@@ -43,3 +49,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "monolog.gui" = ["assets/*.svg", "assets/*.png", "assets/fonts/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
