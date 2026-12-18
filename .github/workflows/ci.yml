@@ -22,7 +22,7 @@ jobs:
 
       - name: Cache liboqs
         id: oqs-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: _oqs
           key: liboqs-${{ env.LIBOQS_VERSION }}-${{ runner.os }}
