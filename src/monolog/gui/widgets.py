@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from monolog.gui import styles
+from monolog.gui.zoom import factor, px, set_fixed
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
@@ -93,9 +94,17 @@ class VSep(QFrame):
 # Ribbon
 # ---------------------------------------------------------------------------
 class RibbonButton(QToolButton):
+    """A large ribbon button: icon over its label. When the ribbon runs out of
+    room it shows its icon only (44 px wide, label in the tooltip), and on a
+    very short window it is also lower (40 px)."""
+    ICON_ONLY_WIDTH, LOW_HEIGHT = 44, 40
+
     def __init__(self, text: str, icon_name: str, width: int = 76, height: int = 62,
                  toggle: bool = False, parent=None):
         super().__init__(parent)
+        self._full_size = (width, height)
+        self.mode = (False, False)        # (icon only, low)
+        self._auto_tip = False            # True while the tooltip is just the label
         self.setObjectName("ribbonToggle" if toggle else "ribbonButton")
         self.setText(text)
         self.setIcon(icon(icon_name))
@@ -105,6 +114,28 @@ class RibbonButton(QToolButton):
         self.setCheckable(toggle)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.TabFocus)
+
+    @property
+    def compact(self) -> bool:
+        return self.mode[0]
+
+    def set_mode(self, icon_only: bool, low: bool = False):
+        if (icon_only, low) == self.mode:
+            return
+        self.mode = (icon_only, low)
+        self.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
+        width, height = self._full_size
+        set_fixed(self, self.ICON_ONLY_WIDTH if icon_only else width, self.LOW_HEIGHT if low else height)
+        if icon_only and not self.toolTip():
+            self._auto_tip = True
+        if self._auto_tip:
+            super().setToolTip(self.text().replace("\n", " ") if icon_only else "")
+            self._auto_tip = icon_only
+
+    def setText(self, text: str):
+        super().setText(text)
+        if getattr(self, "_auto_tip", False):
+            super().setToolTip(text.replace("\n", " "))
 
 
 class RibbonGroup(QWidget):
@@ -126,6 +157,8 @@ class RibbonGroup(QWidget):
         self.caption.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         self.caption.setFixedHeight(15)
         outer.addWidget(self.caption)
+        if caption:
+            self.setToolTip(caption)       # still says what the group is when the caption is hidden
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +174,7 @@ class RowDelegate(QStyledItemDelegate):
     first_pad: x of the first column's icon (or text when there is no icon).
     icon_text_x: x of the first column's text when it has an icon.
     dot_column: column that shows a 7 px status dot, text 14 px after it.
+    All sizes are design sizes at 100 %; painting scales them to the zoom.
     """
 
     def __init__(self, parent=None, row_height: int = 34, first_pad: int = 16,
@@ -156,7 +190,7 @@ class RowDelegate(QStyledItemDelegate):
         self.hover = QColor("#f6f8fb")
 
     def sizeHint(self, option, index):
-        return QSize(super().sizeHint(option, index).width(), self.row_height)
+        return QSize(super().sizeHint(option, index).width(), px(self.row_height))
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -174,21 +208,23 @@ class RowDelegate(QStyledItemDelegate):
         if col == 0:
             deco = index.data(Qt.DecorationRole)
             if isinstance(deco, QIcon) and not deco.isNull():
-                top = rect.y() + (rect.height() - self.icon_px) // 2
-                deco.paint(painter, x + self.first_pad, top, self.icon_px, self.icon_px)
-                x += self.icon_text_x
+                icon_px = px(self.icon_px)
+                top = rect.y() + (rect.height() - icon_px) // 2
+                deco.paint(painter, x + px(self.first_pad), top, icon_px, icon_px)
+                x += px(self.icon_text_x)
             else:
-                x += self.first_pad
+                x += px(self.first_pad)
         elif col == self.dot_column:
             dot = index.data(ROLE_DOT)
             if dot:
                 cy = rect.y() + rect.height() / 2.0
-                svg_renderer(dot).render(painter, QRectF(x, cy - 3.5, 7, 7))
-                x += 14
+                d = 7 * factor()
+                svg_renderer(dot).render(painter, QRectF(x, cy - d / 2, d, d))
+                x += px(14)
 
         painter.setFont(option.font)
         painter.setPen(QPen(colour))
-        available = max(0, rect.right() - x - 8)
+        available = max(0, rect.right() - x - px(8))
         elided = option.fontMetrics.elidedText(str(text), Qt.ElideMiddle if col == 0 else Qt.ElideRight, available)
         painter.drawText(QRectF(x, rect.y(), available, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, elided)
         painter.restore()
@@ -267,7 +303,7 @@ class ProgressCard(QFrame):
     def set_state(self, header: str, title: str, fraction, left: str = "", right: str = ""):
         self.header.setText(header)
         metrics = self.title.fontMetrics()
-        self.title.setText(metrics.elidedText(title, Qt.ElideMiddle, 290))
+        self.title.setText(metrics.elidedText(title, Qt.ElideMiddle, px(290)))
         self.title.setToolTip(title)
         if fraction is None:            # unknown total: busy indicator
             self.bar.setRange(0, 0)

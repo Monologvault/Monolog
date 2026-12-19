@@ -5,7 +5,7 @@ Subpackages: crypto_core, daemons, network, orchestrator, system, vaultmap
 Keep this file free of heavy imports: build tools read the version from it.
 """
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 # The release stage: Alpha now, then Beta, then "" for the first stable release.
 # Write versions as "0.1.1 (Alpha)": a bare "0.1.1" would read as a stable release.
 RELEASE_CHANNEL = "Alpha"

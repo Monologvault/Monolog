@@ -51,6 +51,7 @@ from monolog.system.ghostfile import GhostFileIO
 from monolog.vaultmap import VaultDatabase
 
 from monolog.gui import dialogs, editing
+from monolog.gui import zoom as ui_zoom
 from monolog.gui.workers import GuiTransferProgress, TaskRunner, UiCallbackBridge
 
 # ~/MonoLog/Vaults when installed, <repo>/Vaults in a source checkout (see paths.py).
@@ -174,8 +175,9 @@ ZOOM_LEVELS = (0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)
 SHORTCUTS = (
     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy, cut and paste files inside the vault"),
     ("Ctrl+V", "Paste files copied in File Explorer: they are ingested"),
-    ("Ctrl + / Ctrl - / Ctrl 0", "Zoom the file list in, out, or back to 100%"),
-    ("Ctrl + mouse wheel", "Zoom the file list"),
+    ("Ctrl + / Ctrl - / Ctrl 0", "Zoom in, out, or back to 100% (everywhere in the window)"),
+    ("Ctrl + mouse wheel", "Zoom in or out"),
+    ("Ctrl+N / Ctrl+O", "Vault list: new vault / open a vault file"),
     ("Ctrl+F", "Search this vault"),
     ("F2", "Rename"),
     ("Delete", "Move to the Recycle Bin"),
@@ -183,6 +185,7 @@ SHORTCUTS = (
     ("Backspace", "Go up one folder"),
     ("F5", "Refresh"),
     ("Alt", "Show key tips; press a letter to use a tab or button, Esc to step back"),
+    ("Alt, 1 to 9", "Vault list: open the first nine vaults"),
     ("F1", "This list"),
 )
 
@@ -209,18 +212,40 @@ def library_path() -> str:
 
 
 def load_library() -> dict:
-    lib = {"known": [], "hidden": [], "view": "grid", "zoom": 1.0}
+    lib = {"known": [], "hidden": [], "view": "grid"}
     try:
         with open(library_path(), encoding="utf-8") as f:
             data = json.load(f)
         lib["known"] = [p for p in data.get("known", []) if isinstance(p, str)]
         lib["hidden"] = [p for p in data.get("hidden", []) if isinstance(p, str)]
         lib["view"] = "list" if data.get("view") == "list" else "grid"
-        zoom = data.get("zoom", 1.0)
-        lib["zoom"] = zoom if isinstance(zoom, (int, float)) and zoom in ZOOM_LEVELS else 1.0
+        if data.get("zoom") in ZOOM_LEVELS:
+            lib["zoom"] = data["zoom"]          # saved here by 0.1.1; moved to settings.json on start
     except (OSError, ValueError, AttributeError):
         pass
     return lib
+
+
+def load_settings() -> dict:
+    """Per-user app settings, in the app data folder (paths.settings_path())."""
+    settings = {"zoom": None}
+    try:
+        with open(paths.settings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("zoom") in ZOOM_LEVELS:
+            settings["zoom"] = data["zoom"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return settings
+
+
+def save_settings(settings: dict):
+    path = paths.settings_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=1)
+    os.replace(tmp, path)
 
 
 def save_library(lib: dict):
@@ -1010,6 +1035,12 @@ class VaultController(QObject):
         self._shutting_down = False
         self._card_held = {}             # card -> (last state, monotonic time it was last live)
         self._library = load_library()
+        self._settings = load_settings()
+        legacy_zoom = self._library.pop("zoom", None)
+        if self._settings["zoom"] is None:
+            self._settings["zoom"] = legacy_zoom or 1.0
+            if legacy_zoom:
+                self._save_settings()             # carried over from 0.1.1's vault list file
         self._unlock_dialog = None
         self._edit_busy = False              # a Cut / Copy paste is running
         self._clip = None                    # Cut / Copy: {"token", "mode", "vault", "entries", "folders"}
@@ -1041,7 +1072,7 @@ class VaultController(QObject):
         QApplication.instance().installEventFilter(self)
         self._connect_window()
         window.shutdown_handler = self.shutdown_and_close
-        window.vault.explorer.set_zoom(self._library["zoom"])
+        ui_zoom.set_factor(self._settings["zoom"])
         self.reload_vault_list()
 
     # -- wiring ----------------------------------------------------------------
@@ -2154,15 +2185,22 @@ class VaultController(QObject):
 
     # -- Zoom (Ctrl + / Ctrl - / Ctrl 0) -------------------------------------------
     def zoom(self, step: int):
-        current = self._library.get("zoom", 1.0)
+        """Every level fits: the window rearranges itself (see window.py and zoom.py)."""
+        current = self._settings.get("zoom") or 1.0
         i = ZOOM_LEVELS.index(current) if current in ZOOM_LEVELS else ZOOM_LEVELS.index(1.0)
         i = ZOOM_LEVELS.index(1.0) if step == 0 else max(0, min(len(ZOOM_LEVELS) - 1, i + step))
         level = ZOOM_LEVELS[i]
         if level != current:
-            self._library["zoom"] = level
-            self.w.vault.explorer.set_zoom(level)
-            self._save_library()
+            ui_zoom.set_factor(level)
+            self._settings["zoom"] = level
+            self._save_settings()
         self.notify(f"Zoom {round(level * 100)}%", seconds=3)
+
+    def _save_settings(self):
+        try:
+            save_settings(self._settings)
+        except OSError as exc:                   # a read-only profile: zoom just isn't remembered
+            print(f"[gui] could not save settings: {exc}", file=sys.stderr)
 
     def show_shortcuts(self):
         width = max(len(k) for k, _ in SHORTCUTS)

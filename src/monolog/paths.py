@@ -37,3 +37,29 @@ def enter_data_root() -> str:
 
 def vaults_dir() -> str:
     return os.path.join(data_root(), "Vaults")
+
+
+def settings_dir() -> str:
+    """Where per-user app settings (zoom, ...) live, apart from the vaults:
+
+      Windows  %LOCALAPPDATA%\\MonoLog (next to the sync ledgers)
+      macOS    ~/Library/Application Support/MonoLog
+      Linux    $XDG_CONFIG_HOME/MonoLog, or ~/.config/MonoLog
+
+    MONOLOG_SETTINGS_DIR overrides it (tests, portable setups).
+    """
+    override = os.environ.get("MONOLOG_SETTINGS_DIR")
+    if override:
+        return override
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    elif sys.platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(base, "MonoLog")
+
+
+def settings_path() -> str:
+    return os.path.join(settings_dir(), "settings.json")

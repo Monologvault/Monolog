@@ -10,6 +10,39 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.2] (Alpha) — 2026-12-19
+
+Release notes: [docs/release-notes/0.1.2-alpha.md](docs/release-notes/0.1.2-alpha.md).
+It pairs and syncs with 0.1.1, and opens 0.1.1 vaults unchanged.
+
+### Changed
+- **Zoom now enlarges the whole window**, like zooming a page: text, buttons, ribbons, vault tiles,
+  dialogs, icons, spacing and column widths grow together, from 80% to 200%. Before, only the file
+  list's text and rows changed.
+- Ctrl+Plus, Ctrl+Minus, Ctrl+0 and Ctrl + mouse wheel zoom on every page, including the vault
+  list. With a touchpad, zoom changes once per full wheel step instead of on every small movement.
+- **Every zoom level fits the window.** When room runs out, the window rearranges itself instead of
+  growing past the screen:
+  - the ribbon shows icons only (each label becomes the button's tooltip), and on a short window
+    it hides its group captions, then gets lower;
+  - the preview pane narrows, then folds to its thin strip; its details scroll inside it;
+  - the vault list shows as many columns of tiles as fit, instead of always three;
+  - in tables the Name column keeps some room and the other columns narrow, never below their own
+    label;
+  - the Mesh tab's peers panel narrows, its list scrolls, and the radar picture hides on short
+    windows; View and Settings (not available yet) hide on narrow windows;
+  - dialogs are never taller or wider than the screen: a long one scrolls.
+- **The zoom level is saved in the app data folder** (`%LOCALAPPDATA%\MonoLog\settings.json` on
+  Windows; `~/Library/Application Support/MonoLog` on macOS; `~/.config/MonoLog` on Linux), no
+  longer in the vault list next to your vaults. A zoom level saved by 0.1.1 is carried over.
+  Uninstalling removes it.
+
+### Added
+- On macOS, a trackpad pinch zooms (and Cmd takes the place of Ctrl in every shortcut, as usual).
+- On the vault list: Ctrl+N creates a vault and Ctrl+O opens a vault file.
+- More key tips on the vault list: tap Alt, then 1 to 9 to open one of the first nine vaults,
+  G or L to show tiles or a list, and A for About.
+
 ## [0.1.1] (Alpha) — 2026-12-17
 
 Release notes: [docs/release-notes/0.1.1-alpha.md](docs/release-notes/0.1.1-alpha.md).
@@ -72,6 +105,7 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Monologvault/monolog/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Monologvault/monolog/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Monologvault/monolog/releases/tag/v0.1.0

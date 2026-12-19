@@ -15,7 +15,8 @@ What goes:
   * the trusted-devices database and the test-node folders in the temp folder;
   * Ghost Mode temp folders a crash left behind (overwritten, then deleted);
   * the log, the Home page's vault list, stale lock files and used
-    (.restored) backups.
+    (.restored) backups;
+  * the app settings file (settings.json in the app data folder: zoom).
 """
 import json
 import os
@@ -103,7 +104,11 @@ def purge_local_data(data_root: str = None) -> list:
     for vault in _known_vaults(vaults_dir):
         _vault_leftovers(vault, removed)
 
-    # 4. The data folder: everything that is not a vault, a ledger or a
+    # 4. App settings (zoom, ...) in the app data folder.
+    from monolog.paths import settings_path
+    _remove(settings_path(), removed)
+
+    # 5. The data folder: everything that is not a vault, a ledger or a
     #    live crash-recovery backup.
     if os.path.isdir(data_root):
         for root, dirs, files in os.walk(data_root, topdown=False):

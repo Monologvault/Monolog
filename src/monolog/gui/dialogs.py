@@ -2,11 +2,11 @@
 with a #5d6678 border and a hard 3 px shadow, over a 35 % black scrim."""
 import os
 
-from PySide6.QtCore import QRegularExpression, Qt, QTimer, Signal
+from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout,
+    QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QScrollArea,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from monolog.gui.widgets import (
@@ -39,6 +39,28 @@ def pin_field() -> "PasswordField":
     return field
 
 
+class _SheetScroll(QScrollArea):
+    """Holds a dialog's card. As large as the card, but never larger than the
+    screen: when zoomed in on a small screen the card scrolls instead."""
+
+    def sizeHint(self):
+        body = self.widget()
+        lay = body.layout()
+        w = body.sizeHint().width()
+        h = lay.heightForWidth(w) if lay.hasHeightForWidth() else body.sizeHint().height()
+        screen = self.screen()
+        if screen is None:
+            return QSize(w, h)
+        room = screen.availableGeometry().size() - QSize(40, 40)
+        if h > room.height():
+            w += self.verticalScrollBar().sizeHint().width()
+            h = room.height()
+        return QSize(min(w, room.width()), h)
+
+    def minimumSizeHint(self):
+        return QSize(0, 0)
+
+
 class SheetDialog(QDialog):
     """Base card dialog. Body widgets go in self.body; buttons in add_button()."""
 
@@ -58,12 +80,28 @@ class SheetDialog(QDialog):
         self.closable = True
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 3, 3)          # room for the hard shadow
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.sheet_scroll = _SheetScroll()
+        self.sheet_scroll.setObjectName("sheetScroll")
+        self.sheet_scroll.setWidgetResizable(True)
+        self.sheet_scroll.setFrameShape(QFrame.NoFrame)
+        self.sheet_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sheet_body = QWidget()
+        sheet_body.setObjectName("sheetBody")
+        holder = QVBoxLayout(sheet_body)
+        holder.setContentsMargins(0, 0, 3, 3)         # room for the hard shadow
         self.card = QFrame()
         self.card.setObjectName("dialogCard")
         self.card.setFixedWidth(width)
         apply_card_shadow(self.card)
-        outer.addWidget(self.card)
+        holder.addWidget(self.card)
+        self.sheet_scroll.setWidget(sheet_body)
+        sheet_body.setAutoFillBackground(False)
+        outer.addWidget(self.sheet_scroll)
+        # Reparented widgets count as hidden (size 0) until the dialog is first
+        # shown, but the dialog sizes itself from them just before that.
+        sheet_body.show()
+        self.card.show()
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(23, 20, 23, 20)
@@ -122,6 +160,16 @@ class SheetDialog(QDialog):
     def show_error(self, message: str):
         self.error.setText(message)
         self.error.setVisible(bool(message))
+        self.fit_to_content()
+
+    def fit_to_content(self):
+        """Size the dialog to its card (capped at the screen by _SheetScroll).
+        The layouts' cached sizes can predate a widget being shown, so drop them."""
+        for widget in (self.card, self.sheet_scroll.widget(), self.sheet_scroll):
+            if widget.layout() is not None:
+                widget.layout().invalidate()
+            widget.updateGeometry()               # also clears the size its parent's layout cached
+        self.layout().invalidate()
         self.adjustSize()
 
     # -- scrim and placement --------------------------------------------------
@@ -136,11 +184,17 @@ class SheetDialog(QDialog):
 
     def showEvent(self, event):
         self._set_scrim(True)
-        self.adjustSize()
+        self.fit_to_content()
         owner = self._scrim_owner
         if owner is not None:
             centre = owner.geometry().center()
-            self.move(centre.x() - self.width() // 2, centre.y() - self.height() // 2)
+            x, y = centre.x() - self.width() // 2, centre.y() - self.height() // 2
+            screen = owner.screen()
+            if screen is not None:                    # keep the whole card on the screen
+                room = screen.availableGeometry()
+                x = max(room.left(), min(x, room.right() - self.width()))
+                y = max(room.top(), min(y, room.bottom() - self.height()))
+            self.move(x, y)
         super().showEvent(event)
 
     def hideEvent(self, event):

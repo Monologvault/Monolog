@@ -29,7 +29,7 @@
   #error "Run packaging/build.py: it passes /DSourceDir and the other settings."
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 ; "0.1.1 (Alpha)": how the version is written everywhere people see it.
 #ifndef VersionLabel

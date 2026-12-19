@@ -7,14 +7,17 @@ Esc                                     go back one level, or hide the tips
 Alt again, a click, or leaving the window  hide the tips
 
 The window supplies the targets through keytip_targets(level), which returns a
-list of (letter, widget, action, next_level). Disabled or hidden widgets are
-skipped. Nothing here touches the vault: every action is the same signal a
+list of (letter, widget, action, next_level), optionally followed by a QRect in
+the widget's coordinates: the badge then sits at that rect's left edge, centred
+on its height (used for vault tiles and list rows). Disabled or hidden widgets
+are skipped. Badges are sized for the current zoom. Nothing here touches the vault: every action is the same signal a
 mouse click would send.
 """
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtWidgets import QApplication, QLabel
 
 from monolog.gui import styles
+from monolog.gui.zoom import px
 
 
 class KeyTips(QObject):
@@ -40,24 +43,29 @@ class KeyTips(QObject):
             return
         self.level = level
         self._targets = targets
-        for letter, widget, _action, _next in targets:
+        for target in targets:
+            letter, widget = target[0], target[1]
             badge = QLabel(letter, self.window)
             badge.setObjectName("keyTip")
             badge.setAlignment(Qt.AlignCenter)
             badge.setAttribute(Qt.WA_TransparentForMouseEvents)
             badge.setStyleSheet(
-                f"QLabel#keyTip {{ background: {styles.TEXT}; color: white; border-radius: 3px;"
-                " font-size: 11px; font-weight: 600; padding: 1px 5px; }}")
+                f"QLabel#keyTip {{ background: {styles.TEXT}; color: white; border-radius: {px(3)}px;"
+                f" font-size: {px(11)}px; font-weight: 600; padding: {px(1)}px {px(5)}px; }}")
             badge.adjustSize()
-            if widget.height() >= 56:
+            if len(target) > 4 and target[4] is not None:
+                rect = target[4]
+                anchor = widget.mapTo(self.window, QPoint(rect.left(), rect.top() + rect.height() // 2))
+                x, y = anchor.x(), anchor.y() - badge.height() // 2
+            elif widget.height() >= px(56):
                 # A large ribbon button: on the icon's lower-right corner, clear of its label.
-                anchor = widget.mapTo(self.window, QPoint(widget.width() // 2 + 4, 20))
+                anchor = widget.mapTo(self.window, QPoint(widget.width() // 2 + px(4), px(20)))
                 x, y = anchor.x(), anchor.y()
             else:
                 # Tabs and small buttons: bottom centre, like Office.
                 anchor = widget.mapTo(self.window, QPoint(widget.width() // 2, widget.height()))
                 x = anchor.x() - badge.width() // 2
-                y = anchor.y() - badge.height() + 4
+                y = anchor.y() - badge.height() + px(4)
             badge.move(max(0, x), max(0, y))
             badge.show()
             badge.raise_()
@@ -111,7 +119,7 @@ class KeyTips(QObject):
                 self.hide()
             return True
         text = event.text().upper()
-        for letter, _widget, action, next_level in self._targets:
+        for letter, _widget, action, next_level, *_anchor in self._targets:
             if text and letter == text:
                 self.hide()
                 action()

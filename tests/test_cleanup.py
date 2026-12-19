@@ -9,6 +9,8 @@ def test_purge_keeps_vaults_and_ledgers(tmp_path, monkeypatch):
     tmp = tmp_path / "tmp"
     tmp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp))          # never touch the real temp folder
+    settings = tmp_path / "AppData" / "MonoLog"
+    monkeypatch.setenv("MONOLOG_SETTINGS_DIR", str(settings))    # nor the real settings file
     purged = []
 
     class PrivateKeyManager:                                     # never touch the real credential store
@@ -32,7 +34,8 @@ def test_purge_keeps_vaults_and_ledgers(tmp_path, monkeypatch):
     gone = [root / "monolog.log", vaults / "A.scaf.lock", vaults / "A.scaf.als.restored",
             tmp / "known_devices.db", tmp / "sv_node_2" / "known_devices.db",
             tmp / "monolog_ghost_abc" / "secret.txt", elsewhere.with_name("Mine.scaf.lock"),
-            elsewhere.with_name("Mine.scaf.ams.restored"), vaults / ".monolog_home.json"]
+            elsewhere.with_name("Mine.scaf.ams.restored"), vaults / ".monolog_home.json",
+            settings / "settings.json"]
     for p in keep + gone:
         touch(p)
     (vaults / ".monolog_home.json").write_text(json.dumps({"known": [str(elsewhere)]}))

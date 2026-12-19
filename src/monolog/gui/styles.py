@@ -328,6 +328,10 @@ QToolButton#squareButton {{
 QToolButton#squareButton:hover {{ background: {MENU_HOVER}; }}
 QToolButton#squareButton:checked {{ background: {ACCENT_TILE}; border: 1px solid {ACCENT}; }}
 QScrollArea#welcomeScroll, #welcomeScrollBody {{ background: transparent; border: none; }}
+QScrollArea#pageScroll, QScrollArea#pageScroll > #qt_scrollarea_viewport {{ background: {WHITE}; border: none; }}
+QScrollArea#peerScroll, QScrollArea#peerScroll > #qt_scrollarea_viewport, #peerList {{ background: transparent; border: none; }}
+QScrollArea#previewScroll, QScrollArea#previewScroll > #qt_scrollarea_viewport, #previewBody {{ background: transparent; border: none; }}
+QScrollArea#sheetScroll, QScrollArea#sheetScroll > #qt_scrollarea_viewport, #sheetBody {{ background: transparent; border: none; }}
 #vaultTile {{ background: {WHITE}; border: 1px solid {BORDER}; }}
 #vaultTile:hover {{ border: 1px solid {BORDER_CONTROL}; }}
 #vaultTile[selected="true"] {{ background: {ACCENT_TILE}; border: 1px solid {ACCENT}; }}

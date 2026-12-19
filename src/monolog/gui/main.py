@@ -110,7 +110,9 @@ def create_app():
     font.setPixelSize(13)
     font.setHintingPreference(QFont.PreferNoHinting)
     app.setFont(font)
-    app.setStyleSheet(styles.STYLESHEET)
+    # Sets the stylesheet, and scales it and every widget's sizes with the zoom.
+    from monolog.gui import zoom
+    zoom.install(app, styles.STYLESHEET, font_px=13)
     return app
 
 

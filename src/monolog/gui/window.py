@@ -5,7 +5,7 @@ spacings taken from the frame coordinates). The window knows nothing about
 the vault: it renders what the controller hands it and emits a Qt Signal for
 every user action.
 """
-from PySide6.QtCore import QItemSelectionModel, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,10 +16,35 @@ from PySide6.QtWidgets import (
 
 from monolog import APP_TITLE, VERSION_LABEL  # window title, defined once in monolog/__init__.py
 from monolog.gui.keytips import KeyTips
+from monolog.gui.zoom import factor, px, set_fixed
 from monolog.gui.widgets import (
     ROLE_DOT, ROLE_PAYLOAD, ClickableFrame, Label, ProgressCard, RibbonButton,
     RibbonGroup, RowDelegate, SvgIcon, VSep, icon, icon_button, repolish, small_button,
 )
+
+class PageStack(QStackedWidget):
+    """A QStackedWidget that asks only for the room its current page needs
+    (Qt's asks for the largest page's), so a hidden page never makes the
+    window bigger. Used for the window's pages, the ribbons and the tab bodies."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.currentChanged.connect(lambda _i: self.updateGeometry())
+
+    def sizeHint(self):
+        page = self.currentWidget()
+        return page.sizeHint() if page is not None else super().sizeHint()
+
+    def minimumSizeHint(self):
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page is not None else super().minimumSizeHint()
+
+    def hasHeightForWidth(self):
+        # Pages lay out their own wrapped text. Reported upwards, their
+        # *preferred* height would be taken as a required one by the window's
+        # scroll area, which would then scroll pages that fit.
+        return False
+
 
 FIGMA_SIZE = QSize(1440, 900)          # every frame on the page is 1440 x 900
 MIN_SIZE = QSize(1024, 640)
@@ -122,12 +147,11 @@ class VaultTile(ClickableFrame):
         names = QVBoxLayout()
         names.setContentsMargins(0, 2, 0, 0)
         names.setSpacing(4)
-        name = Label("", "tileName")
-        name.setText(name.fontMetrics().elidedText(entry["name"], Qt.ElideMiddle, 270))
-        names.addWidget(name)
-        path = Label("", "tilePath")
-        path.setText(path.fontMetrics().elidedText(entry["folder"], Qt.ElideMiddle, 270))
-        names.addWidget(path)
+        self.name_label = Label("", "tileName")
+        names.addWidget(self.name_label)
+        self.path_label = Label("", "tilePath")
+        names.addWidget(self.path_label)
+        self.apply_zoom()
         names.addStretch(1)
         top.addLayout(names, 1)
         lay.addLayout(top)
@@ -141,6 +165,10 @@ class VaultTile(ClickableFrame):
         bottom.addWidget(chip)
         lay.addLayout(bottom)
         self.set_selected(False)
+
+    def apply_zoom(self, _factor=None):
+        for label, text in ((self.name_label, self.entry["name"]), (self.path_label, self.entry["folder"])):
+            label.setText(label.fontMetrics().elidedText(text, Qt.ElideMiddle, px(270)))
 
     def set_selected(self, selected: bool):
         self.setProperty("selected", selected)
@@ -205,7 +233,8 @@ class WelcomePage(QWidget):
         body.setSpacing(0)
         body.addWidget(Label("Welcome to MonoLog", "welcomeTitle"))
         body.addSpacing(3)
-        body.addWidget(Label("Open an existing vault or create a new one.", "welcomeSubtitle"))
+        self.subtitle = Label("Open an existing vault or create a new one.", "welcomeSubtitle")
+        body.addWidget(self.subtitle)
         body.addSpacing(38)
 
         row = QHBoxLayout()
@@ -245,6 +274,7 @@ class WelcomePage(QWidget):
         self.grid_scroll.setFrameShape(QFrame.NoFrame)
         self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid_scroll.setWidget(grid_host)
+        self.grid_scroll.viewport().installEventFilter(self)     # re-flow the tiles on resize
 
         # list view
         self.table = QTreeWidget()
@@ -301,6 +331,7 @@ class WelcomePage(QWidget):
         self.clone_tile.clicked.connect(self.cloneVault)
         self.tiles = []
         self.entries = []
+        self._columns_shown = 0
         self.view_mode = "grid"
         self.set_view_mode("grid")
         self.set_vaults([])
@@ -319,21 +350,15 @@ class WelcomePage(QWidget):
         self.entries = list(entries)
         for tile in self.tiles:
             self.grid.removeWidget(tile)
+            tile.hide()                       # gone now, not at the next event-loop turn
             tile.deleteLater()
-        self.grid.removeWidget(self.new_tile)
-        self.grid.removeWidget(self.clone_tile)
         self.tiles = []
-        columns = 3
-        for i, entry in enumerate(self.entries):
+        for entry in self.entries:
             tile = VaultTile(entry)
             tile.clicked.connect(lambda p=entry["path"]: self.vaultChosen.emit(p))
             tile.menuRequested.connect(lambda pos, e=entry: self._vault_menu(e, pos))
-            self.grid.addWidget(tile, i // columns, i % columns)
             self.tiles.append(tile)
-        base = len(self.entries)
-        for j, tile in enumerate((self.new_tile, self.clone_tile)):
-            k = base + j if base % columns + 2 <= columns else (base // columns + 1) * columns + j
-            self.grid.addWidget(tile, k // columns, k % columns)
+        self._layout_tiles(force=True)
 
         self.table.clear()
         for entry in self.entries:
@@ -344,6 +369,58 @@ class WelcomePage(QWidget):
             self.table.addTopLevelItem(item)
         self.list_box.setVisible(bool(self.entries))
         self.list_empty.setVisible(not self.entries)
+
+    def _layout_tiles(self, force: bool = False):
+        """As many 360 px columns as fit (fewer when zoomed in), with the two
+        action tiles side by side after the vaults when there is room."""
+        tile_w = self.new_tile.minimumWidth()
+        gap = max(0, self.grid.horizontalSpacing())
+        columns = max(1, (self.grid_scroll.viewport().width() + gap) // (tile_w + gap))
+        if columns == self._columns_shown and not force:
+            return
+        self._columns_shown = columns
+        for tile in self.tiles + [self.new_tile, self.clone_tile]:
+            self.grid.removeWidget(tile)
+        for i, tile in enumerate(self.tiles):
+            self.grid.addWidget(tile, i // columns, i % columns)
+        base = len(self.tiles)
+        for j, tile in enumerate((self.new_tile, self.clone_tile)):
+            if columns < 2 or base % columns + 2 <= columns:
+                k = base + j
+            else:
+                k = (base // columns + 1) * columns + j
+            self.grid.addWidget(tile, k // columns, k % columns)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.grid_scroll.viewport():
+            self._layout_tiles()
+        return super().eventFilter(obj, event)
+
+    def apply_zoom(self, _factor=None):
+        # The tiles are resized by the same pass that calls this: re-flow after it.
+        QTimer.singleShot(0, lambda: self._layout_tiles(force=True))
+        QTimer.singleShot(0, self._fit_height)
+
+    def _fit_height(self):
+        # On a very short window (design px, so it scales with zoom) the
+        # subtitle gives its room to the vaults.
+        self.subtitle.setVisible(self.height() / factor() >= 340)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_height()
+
+    def about_anchor(self) -> QRect:
+        """Just after the 'About' link, for its key tip (the label spans the page)."""
+        x = self.about_link.fontMetrics().horizontalAdvance(f"MonoLog Vault {VERSION_LABEL} · About")
+        return QRect(x + px(6), 0, 0, self.about_link.height())
+
+    def vault_at(self, n: int):
+        """The path of the n-th vault (from 0) as shown in the current view."""
+        if self.view_mode == "list":
+            item = self.table.topLevelItem(n)
+            return item.data(0, ROLE_PAYLOAD) if item is not None else None
+        return self.tiles[n].entry["path"] if n < len(self.tiles) else None
 
     def set_selected(self, path: str):
         for tile in self.tiles:
@@ -375,11 +452,74 @@ class WelcomePage(QWidget):
 # ---------------------------------------------------------------------------
 # Ribbons (frames "Home tab" and "Mesh tab")
 # ---------------------------------------------------------------------------
-class HomeRibbon(QFrame):
+class Ribbon(QFrame):
+    """A ribbon that always fits the window, at any zoom.
+
+    Width: large buttons (icon over label, the Figma design) when there is room,
+    otherwise every button shows its icon only, with the label as its tooltip.
+    Height (set by VaultPage): full; short (group captions hidden); low (icons
+    only, lower buttons). The ribbon never asks for more width than it gets
+    (minimumSizeHint), so it cannot push the window wider than the screen."""
+    HEIGHTS = {"full": 92, "short": 74, "low": 52}
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("ribbon")
-        self.setFixedHeight(92)
+        self.setFixedHeight(self.HEIGHTS["full"])
+        self.compact = False                  # too narrow for the large buttons
+        self.height_mode = "full"
+        self._full_width = 0                  # design px the large buttons need, measured while shown
+
+    @property
+    def short(self) -> bool:
+        return self.height_mode != "full"
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def groups(self):
+        return self.findChildren(RibbonGroup)
+
+    def _apply_mode(self):
+        icon_only = self.compact or self.height_mode == "low"
+        low = self.height_mode == "low"
+        for button in self.findChildren(RibbonButton):
+            button.set_mode(icon_only, low)
+        self._extra_mode(icon_only, low)
+
+    def _extra_mode(self, icon_only: bool, low: bool):
+        """Buttons that are not RibbonButtons (Exit Vault) switch here."""
+
+    def fit(self):
+        if not self.compact and self.height_mode != "low":
+            layout = self.layout()
+            layout.activate()
+            self._full_width = layout.minimumSize().width() / factor()
+        compact = self.width() < self._full_width * factor()
+        if compact != self.compact:
+            self.compact = compact
+            self._apply_mode()
+
+    def set_height_mode(self, mode: str):
+        if mode == self.height_mode:
+            return
+        self.height_mode = mode
+        for group in self.groups():
+            group.caption.setVisible(mode == "full")
+        set_fixed(self, height=self.HEIGHTS[mode])
+        self._apply_mode()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def apply_zoom(self, _factor=None):
+        QTimer.singleShot(0, self.fit)        # after the zoom pass has resized the buttons
+
+
+class HomeRibbon(Ribbon):
+    def __init__(self, parent=None):
+        super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 13, 0)
         lay.setSpacing(0)
@@ -420,18 +560,21 @@ class HomeRibbon(QFrame):
         self.exit.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         self.exit.setFixedSize(96, 56)
         self.exit.setCursor(Qt.PointingHandCursor)
-        exit_group = RibbonGroup("Save and lock", [self.exit], pad=0, top=7)
-        exit_group.setFixedWidth(114)
-        exit_group.layout().itemAt(0).setAlignment(Qt.AlignHCenter)
+        self.exit_group = RibbonGroup("Save and lock", [self.exit], pad=0, top=7)
+        self.exit_group.setFixedWidth(114)
+        self.exit_group.layout().itemAt(0).setAlignment(Qt.AlignHCenter)
         lay.addSpacing(5)
-        lay.addWidget(exit_group)
+        lay.addWidget(self.exit_group)
+
+    def _extra_mode(self, icon_only: bool, low: bool):
+        self.exit.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
+        set_fixed(self.exit, 44 if icon_only else 96, 40 if low else 56)
+        set_fixed(self.exit_group, width=60 if icon_only else 114)
 
 
-class MeshRibbon(QFrame):
+class MeshRibbon(Ribbon):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setObjectName("ribbon")
-        self.setFixedHeight(92)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 13, 0)
         lay.setSpacing(0)
@@ -468,7 +611,6 @@ class MeshRibbon(QFrame):
 # Home tab body: address row, file list, preview pane, pop-ups, drop zone
 # ---------------------------------------------------------------------------
 class FileList(QTreeWidget):
-    zoomStep = Signal(int)            # Ctrl + mouse wheel: +1 / -1
     COLUMNS = ("Name", "Date modified", "Size", "Sync")
     WIDTHS = (491, 277, 158, 214)     # x = 16 / 491 / 768 / 926 in the frame
 
@@ -513,15 +655,6 @@ class FileList(QTreeWidget):
     # pattern does when the rectangle resizes.
     BAND_FILL = QColor(43, 111, 208, 36)
     BAND_LINE = QColor("#2b6fd0")
-
-    def wheelEvent(self, event):
-        if event.modifiers() & Qt.ControlModifier:
-            steps = event.angleDelta().y()
-            if steps:
-                self.zoomStep.emit(1 if steps > 0 else -1)
-            event.accept()
-            return
-        super().wheelEvent(event)
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
@@ -650,22 +783,14 @@ class ExplorerView(QWidget):
 
         self.current_path = "/"
         self._payloads = {}
+        self._thumb_source = None
         self.drops_enabled = True
         self.setAcceptDrops(True)
 
-    # -- zoom (Ctrl + / Ctrl - / Ctrl 0, Ctrl + mouse wheel) ------------------
-    def set_zoom(self, factor: float):
-        """Scale the file list's text, icons and rows. 1.0 is the normal size."""
-        d = self.list.itemDelegate()
-        d.row_height = round(34 * factor)
-        d.icon_px = round(18 * factor)
-        d.first_pad = round(16 * factor)
-        d.icon_text_x = round(44 * factor)
-        self.list.setStyleSheet(
-            f"QTreeWidget#fileList {{ font-size: {round(13 * factor)}px; }}"
-            f" QTreeWidget#fileList QHeaderView::section {{ font-size: {round(12 * factor)}px; }}")
-        self.list.doItemsLayout()
-        self.list.viewport().update()
+    # -- zoom (see zoom.py): the thumbnail is a pixmap, so render it again -------
+    def apply_zoom(self, _factor=None):
+        self.set_thumbnail(self._thumb_source)
+        QTimer.singleShot(0, self._fit_pane)
 
     # -- preview pane (300 px, collapsible) ----------------------------------
     def _build_preview(self) -> QFrame:
@@ -693,6 +818,7 @@ class ExplorerView(QWidget):
         pl.addSpacing(6)
 
         self.preview_body = QWidget()
+        self.preview_body.setObjectName("previewBody")
         bl = QVBoxLayout(self.preview_body)
         bl.setContentsMargins(8, 0, 0, 0)
         bl.setSpacing(0)
@@ -718,18 +844,68 @@ class ExplorerView(QWidget):
         bl.addStretch(1)
         self.preview_empty = Label("Select a file to see its details.", "previewEmpty", wrap=True)
         bl.insertWidget(0, self.preview_empty)
-        pl.addWidget(self.preview_body, 1)
-        self._preview_open = True
+        # The details scroll inside the pane, so a tall preview never sets the
+        # window's height (at high zoom on a short screen).
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setObjectName("previewScroll")
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setFrameShape(QFrame.NoFrame)
+        self.preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.preview_scroll.setWidget(self.preview_body)
+        self.preview_body.setAutoFillBackground(False)
+        pl.addWidget(self.preview_scroll, 1)
+        self._preview_open = True          # the user's choice (the toggle button)
+        self._pane_forced = False          # opened by hand although the window is narrow
+        self._pane_width = 300
+        self._thumb_size = (266, 168)      # design px the thumbnail pixmap is scaled to
         self.set_preview(None)
         return pane
 
     def _toggle_preview(self):
-        self._preview_open = not self._preview_open
-        self.preview_body.setVisible(self._preview_open)
-        self.preview_title.setVisible(self._preview_open)
-        self.preview.setFixedWidth(300 if self._preview_open else 44)
-        self.pane_toggle.setToolTip("Hide preview pane" if self._preview_open else "Show preview pane")
+        if self._pane_shown():
+            self._preview_open, self._pane_forced = False, False
+        else:
+            self._preview_open, self._pane_forced = True, not self._pane_room()
+        self._fit_pane()
         self.previewToggled.emit(self._preview_open)
+
+    # -- fitting the window: the preview pane narrows, then folds ----------------
+    LIST_MIN, PANE_WIDTH, PANE_MIN, PANE_FOLDED = 460, 300, 200, 44     # design px
+
+    def _pane_room(self) -> bool:
+        return self.width() / factor() - self.LIST_MIN >= self.PANE_MIN
+
+    def _pane_shown(self) -> bool:
+        return self._preview_open and (self._pane_room() or self._pane_forced)
+
+    def _fit_pane(self):
+        """The file list keeps at least 460 px (x zoom). The pane gives way first:
+        300 px when there is room, down to 200, then folded to its 44 px strip
+        (its button opens it again). The search box narrows on small windows."""
+        width_design = self.width() / factor()
+        shown = self._pane_shown()
+        pane = int(min(self.PANE_WIDTH, max(width_design - self.LIST_MIN, self.PANE_MIN))) if shown \
+            else self.PANE_FOLDED
+        self.preview_scroll.setVisible(shown)
+        self.preview_title.setVisible(shown)
+        self.pane_toggle.setToolTip("Hide preview pane" if shown else "Show preview pane")
+        if pane != self._pane_width:
+            self._pane_width = pane
+            set_fixed(self.preview, width=pane)
+            if shown:
+                thumb_w = pane - 32                     # the pane's margins: 8 + 8 left, 16 right
+                thumb_h = round(thumb_w * 170 / 268)
+                set_fixed(self.thumbnail, thumb_w, thumb_h)
+                self._thumb_size = (thumb_w - 2, thumb_h - 2)
+                self.set_thumbnail(self._thumb_source)
+        search = 260 if width_design >= 760 else 160
+        if search != self.search.property("designWidth"):
+            self.search.setProperty("designWidth", search)
+            set_fixed(self.search, width=search)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_pane()
 
     def set_preview(self, details):
         while self.preview_grid.count():
@@ -761,12 +937,14 @@ class ExplorerView(QWidget):
                 self.preview_grid.addWidget(val, r, 1)
 
     def set_thumbnail(self, pixmap):
+        self._thumb_source = pixmap
         if pixmap is None or pixmap.isNull():
             self.thumbnail.setPixmap(QPixmap())
             self.thumb_placeholder.show()
             return
         self.thumb_placeholder.hide()
-        self.thumbnail.setPixmap(pixmap.scaled(266, 168, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        w, h = self._thumb_size
+        self.thumbnail.setPixmap(pixmap.scaled(px(w), px(h), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     # -- rows ------------------------------------------------------------------
     def set_rows(self, rows, keep_selection: bool = True):
@@ -925,21 +1103,39 @@ class MeshView(QFrame):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(16)
 
-        # Discovered peers (400 px)
+        # Discovered peers (400 px; narrower on small windows, see _fit)
         peers = QFrame()
         peers.setObjectName("panel")
         peers.setFixedWidth(400)
+        self.peers_panel = peers
+        self._peers_width = 400
         pl = QVBoxLayout(peers)
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(0)
         pl.addWidget(self._panel_header("Discovered Peers"))
-        pl.addSpacing(8)
-        pl.addWidget(SvgIcon("radar.svg"), 0, Qt.AlignHCenter)
-        pl.addSpacing(8)
+        self.radar = QWidget()                # the radar picture, hidden on short windows
+        rl = QVBoxLayout(self.radar)
+        rl.setContentsMargins(0, 8, 0, 8)
+        rl.addWidget(SvgIcon("radar.svg"), 0, Qt.AlignHCenter)
+        pl.addWidget(self.radar)
+        # The peer list scrolls, so many peers never set the window's height.
+        peer_list = QWidget()
+        peer_list.setObjectName("peerList")
+        ll = QVBoxLayout(peer_list)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
         self.peer_rows = QVBoxLayout()
         self.peer_rows.setSpacing(0)
-        pl.addLayout(self.peer_rows)
-        pl.addStretch(1)
+        ll.addLayout(self.peer_rows)
+        ll.addStretch(1)
+        peer_scroll = QScrollArea()
+        peer_scroll.setObjectName("peerScroll")
+        peer_scroll.setWidgetResizable(True)
+        peer_scroll.setFrameShape(QFrame.NoFrame)
+        peer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        peer_scroll.setWidget(peer_list)
+        peer_list.setAutoFillBackground(False)
+        pl.addWidget(peer_scroll, 1)
         lay.addWidget(peers)
 
         # Trusted devices
@@ -958,7 +1154,7 @@ class MeshView(QFrame):
         self.table.setUniformRowHeights(True)
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.setFocusPolicy(Qt.NoFocus)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)   # only when zoomed in on a narrow window
         self.table.setItemDelegate(RowDelegate(self.table, row_height=38, first_pad=13, dot_column=2))
         header = self.table.header()
         header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -966,7 +1162,7 @@ class MeshView(QFrame):
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for col, width in ((1, 201), (2, 168), (3, 167), (4, 224)):
-            header.setSectionResizeMode(col, QHeaderView.Fixed)
+            header.setSectionResizeMode(col, QHeaderView.Interactive)     # narrow to keep Device visible
             header.resizeSection(col, width)
         tl.addWidget(self.table, 1)
         self.trusted_empty = Label("No trusted devices yet. Turn on Pairing Mode here and pair from the other "
@@ -976,6 +1172,24 @@ class MeshView(QFrame):
         tl.insertWidget(1, self.trusted_empty)
         lay.addWidget(trusted, 1)
         self.set_peers([], note="Press Connect to Peer to scan the local network.")
+
+    # -- fitting the window -----------------------------------------------------
+    def _fit(self):
+        """The peers panel takes 36 % of the width, between 220 and 400 px."""
+        width = int(min(400, max(220, self.width() / factor() * 0.36)))
+        if width != self._peers_width:
+            self._peers_width = width
+            set_fixed(self.peers_panel, width=width)
+
+    def set_short(self, short: bool):
+        self.radar.setVisible(not short)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def apply_zoom(self, _factor=None):
+        QTimer.singleShot(0, self._fit)
 
     @staticmethod
     def _panel_header(title: str) -> QFrame:
@@ -1093,7 +1307,7 @@ class VaultPage(QWidget):
         sl.addLayout(countdown_wrap)
         lay.addWidget(strip)
 
-        self.ribbons = QStackedWidget()
+        self.ribbons = PageStack()
         self.ribbons.setFixedHeight(92)
         self.home_ribbon = HomeRibbon()
         self.mesh_ribbon = MeshRibbon()
@@ -1101,7 +1315,7 @@ class VaultPage(QWidget):
         self.ribbons.addWidget(self.mesh_ribbon)
         lay.addWidget(self.ribbons)
 
-        self.bodies = QStackedWidget()
+        self.bodies = PageStack()
         self.explorer = ExplorerView()
         self.mesh = MeshView()
         self.bodies.addWidget(self.explorer)
@@ -1112,6 +1326,36 @@ class VaultPage(QWidget):
         lay.addWidget(self.status)
 
         self.tabs["Home"].setChecked(True)
+
+    # Page heights (design px, so they scale with the zoom) below which the
+    # ribbons give up their captions (short), then their labels too (low), so
+    # the file list keeps room for rows.
+    SHORT_BELOW, LOW_BELOW = 600, 440
+
+    def _fit_width(self):
+        # View and Settings are placeholders ("Not available yet"): on a narrow
+        # window (design px, so it scales with zoom) they give their room up.
+        narrow = self.width() / factor() < 600
+        for name in ("View", "Settings"):
+            self.tabs[name].setVisible(not narrow)
+
+    def _fit_height(self):
+        self._fit_width()
+        h = self.height() / factor()
+        mode = "low" if h < self.LOW_BELOW else "short" if h < self.SHORT_BELOW else "full"
+        if mode != self.home_ribbon.height_mode:
+            for ribbon in (self.home_ribbon, self.mesh_ribbon):
+                ribbon.set_height_mode(mode)
+            set_fixed(self.ribbons, height=Ribbon.HEIGHTS[mode])
+        self.explorer.drop_hint.setVisible(mode != "low")
+        self.mesh.set_short(h < self.SHORT_BELOW)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_height()
+
+    def apply_zoom(self, _factor=None):
+        QTimer.singleShot(0, self._fit_height)
 
 
 # ---------------------------------------------------------------------------
@@ -1181,22 +1425,34 @@ class MainWindow(QMainWindow):
         root.setObjectName("root")
         self.stack_layout = QStackedLayout(root)
         self.stack_layout.setStackingMode(QStackedLayout.StackAll)
-        self.pages = QStackedWidget()
+        self.pages = PageStack()
         self.welcome = WelcomePage()
         self.vault = VaultPage()
         self.pages.addWidget(self.welcome)
         self.pages.addWidget(self.vault)
-        self.stack_layout.addWidget(self.pages)
+        # Safety net: the pages rearrange themselves to fit (ribbons, preview
+        # pane, tiles), but if the window is still smaller than they need, they
+        # scroll instead of forcing the window larger than the screen.
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setObjectName("pageScroll")
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setFrameShape(QFrame.NoFrame)
+        self.page_scroll.setWidget(self.pages)
+        self.pages.setAutoFillBackground(False)   # setWidget turns it on: keep the pages' white
+        self.stack_layout.addWidget(self.page_scroll)
         self.scrim = QWidget()
         self.scrim.setObjectName("scrim")
         self.scrim.setAttribute(Qt.WA_StyledBackground, True)
         self.stack_layout.addWidget(self.scrim)
         self.scrim.hide()
-        self.stack_layout.setCurrentWidget(self.pages)
+        self.stack_layout.setCurrentWidget(self.page_scroll)
         self.setCentralWidget(root)
 
+        self._wheel_zoom = 0                 # Ctrl + wheel, in 1/120 notches
+        self._pinch_zoom = 0.0               # trackpad pinch (macOS), in scale steps
         self._wire()
         self.keytips = KeyTips(self)
+        QApplication.instance().installEventFilter(self)     # Ctrl + wheel anywhere in the window
         self.show_welcome()
 
     def _initial_size(self) -> QSize:
@@ -1289,13 +1545,21 @@ class MainWindow(QMainWindow):
                 shortcut.setContext(Qt.WidgetWithChildrenShortcut)
                 shortcut.activated.connect(handler)
 
-        # Zoom the file list: Ctrl + / Ctrl - / Ctrl 0 (and Ctrl + mouse wheel).
+        # Zoom the whole window, on every page: Ctrl + / Ctrl - / Ctrl 0 (and Ctrl + mouse wheel).
         for keys, step in ((("Ctrl+=", "Ctrl++"), 1), (("Ctrl+-",), -1), (("Ctrl+0",), 0)):
             for key in keys:
-                shortcut = QShortcut(QKeySequence(key), v)
-                shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                shortcut = QShortcut(QKeySequence(key), self)
+                shortcut.setContext(Qt.WindowShortcut)
                 shortcut.activated.connect(lambda s=step: self.zoomRequested.emit(s))
-        ex.list.zoomStep.connect(self.zoomRequested)
+
+        # The vault list (Home screen) only: Ctrl+N new vault, Ctrl+O open a vault file.
+        self.home_shortcuts = []
+        for seq, handler in ((QKeySequence.New, self.createVaultRequested),
+                             (QKeySequence.Open, self.openVaultFileRequested)):
+            shortcut = QShortcut(seq, self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(handler)
+            self.home_shortcuts.append(shortcut)
 
         help_key = QShortcut(QKeySequence(Qt.Key_F1), self)
         help_key.setContext(Qt.WindowShortcut)
@@ -1366,9 +1630,28 @@ class MainWindow(QMainWindow):
     def keytip_targets(self, level: str):
         v, w = self.vault, self.welcome
         if level == "welcome":
-            return [("N", w.new_button, w.new_button.click, None),
-                    ("O", w.open_button, w.open_button.click, None),
-                    ("C", w.clone_button, w.clone_button.click, None)]
+            targets = [("N", w.new_button, w.new_button.click, None),
+                       ("O", w.open_button, w.open_button.click, None),
+                       ("C", w.clone_button, w.clone_button.click, None),
+                       ("G", w.grid_button, w.grid_button.click, None),
+                       ("L", w.list_button, w.list_button.click, None),
+                       ("A", w.about_link, self.aboutRequested.emit, None, w.about_anchor())]
+            # 1 to 9 open the first nine vaults, in the order they are shown.
+            for n in range(9):
+                path = w.vault_at(n)
+                if path is None:
+                    break
+                open_it = lambda p=path: self.unlockRequested.emit(p)
+                if w.view_mode == "list":
+                    table = w.table
+                    rect = table.visualItemRect(table.topLevelItem(n))
+                    if not table.viewport().rect().intersects(rect):
+                        continue                      # scrolled out of view
+                    targets.append((str(n + 1), table.viewport(), open_it, None,
+                                    QRect(rect.left() + px(4), rect.top(), 0, rect.height())))
+                else:
+                    targets.append((str(n + 1), w.tiles[n], open_it, None, QRect(px(4), px(4), 0, px(20))))
+            return targets
         if level == "tabs":
             return [("F", v.file_tab, v.file_tab.showMenu, None),
                     ("H", v.tabs["Home"], v.tabs["Home"].click, "Home"),
@@ -1388,6 +1671,8 @@ class MainWindow(QMainWindow):
     def show_welcome(self):
         self.pages.setCurrentWidget(self.welcome)
         self.setWindowTitle(APP_TITLE)
+        for shortcut in self.home_shortcuts:
+            shortcut.setEnabled(True)
 
     def show_vault(self, name: str):
         self.vault.title_bar.set_vault(name, True)
@@ -1395,9 +1680,35 @@ class MainWindow(QMainWindow):
         self._switch_tab("Home")
         self.pages.setCurrentWidget(self.vault)
         self.setWindowTitle(APP_TITLE)
+        for shortcut in self.home_shortcuts:
+            shortcut.setEnabled(False)
 
     def vault_visible(self) -> bool:
         return self.pages.currentWidget() is self.vault
+
+    # -- Ctrl + mouse wheel (Cmd + wheel on macOS) zooms, anywhere in this window --
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Wheel and event.modifiers() & Qt.ControlModifier
+                and isinstance(obj, QWidget) and obj.window() is self):
+            # Touchpads send many small steps: zoom once per mouse-wheel notch (120).
+            self._wheel_zoom += event.angleDelta().y()
+            while abs(self._wheel_zoom) >= 120:
+                step = 1 if self._wheel_zoom > 0 else -1
+                self._wheel_zoom -= 120 * step
+                self.zoomRequested.emit(step)
+            event.accept()
+            return True
+        # A trackpad pinch (macOS sends it as a native zoom gesture): one zoom
+        # step per 25 % of pinch.
+        if (event.type() == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture
+                and isinstance(obj, QWidget) and obj.window() is self):
+            self._pinch_zoom += event.value()
+            while abs(self._pinch_zoom) >= 0.25:
+                step = 1 if self._pinch_zoom > 0 else -1
+                self._pinch_zoom -= 0.25 * step
+                self.zoomRequested.emit(step)
+            return True
+        return super().eventFilter(obj, event)
 
     # -- scrim (used by dialogs) -------------------------------------------
     def push_scrim(self):
