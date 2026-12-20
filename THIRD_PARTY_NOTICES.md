@@ -3398,7 +3398,41 @@ For more information, please see
 <http://creativecommons.org/publicdomain/zero/1.0/>
 ```
 
-### 41. liboqs 0.15.0 (applies to src/sig_stfl/xmss)
+### 41. liboqs 0.15.0 (applies to src/sig_stfl/lms/external)
+
+```text
+******************************************************************************
+Copyright (c) 2017 Cisco Systems, Inc.  All rights reserved.
+ 
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the following
+  disclaimer in the documentation and/or other materials provided
+  with the distribution.
+Neither the name of the Cisco Systems, Inc. nor the names of its
+  contributors may be used to endorse or promote products derived
+  from this software without specific prior written permission.
+ 
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+OF THE POSSIBILITY OF SUCH DAMAGE.
+******************************************************************************
+```
+
+### 42. liboqs 0.15.0 (applies to src/sig_stfl/xmss)
 
 ```text
 ## License
@@ -3425,7 +3459,7 @@ This XMSS reference implementation is based on the [XMSS reference implementatio
 The software and documentation are provided "as is" and SandboxAQ hereby disclaims all warranties, whether express, implied, statutory, or otherwise. SandboxAQ specifically disclaims, without limitation, all implied warranties of merchantability, fitness for a particular purpose, title, and non-infringement, and all warranties arising from course of dealing, usage, or trade practice. SandboxAQ makes no warranty of any kind that the software and documentation, or any products or results of the use thereof, will meet any person's requirements, operate without interruption, achieve any intended result, be compatible or work with any software, system or other services, or be secure, accurate, complete, free of harmful code, or error-free.
 ```
 
-### 42. PyInstaller 6.22.3 bootloader (COPYING.txt)
+### 43. PyInstaller 6.22.3 bootloader (COPYING.txt)
 
 ```text
 ================================
@@ -4078,7 +4112,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 43. Qt 6.12.1, PySide6 6.12.1, shiboken6 6.12.1 (LGPL-3.0)
+### 44. Qt 6.12.1, PySide6 6.12.1, shiboken6 6.12.1 (LGPL-3.0)
 
 ```text
                    GNU LESSER GENERAL PUBLIC LICENSE
@@ -4248,7 +4282,7 @@ permanent authorization for you to choose that version for the
 Library.
 ```
 
-### 44. Qt 6.12.1, PySide6 6.12.1, shiboken6 6.12.1 (GPL-3.0, which LGPL-3.0 builds on)
+### 45. Qt 6.12.1, PySide6 6.12.1, shiboken6 6.12.1 (GPL-3.0, which LGPL-3.0 builds on)
 
 ```text
                     GNU GENERAL PUBLIC LICENSE
@@ -4927,7 +4961,7 @@ Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
 ```
 
-### 45. tqdm (MPL-2.0 full text)
+### 46. tqdm (MPL-2.0 full text)
 
 ```text
 Mozilla Public License Version 2.0
