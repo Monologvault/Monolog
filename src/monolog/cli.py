@@ -982,9 +982,16 @@ def run_cli():
                         input(f"\n[!] Error: {e}. Press Enter.")
                 elif selection:
                     _, uuid, v_ts = selection
-                    new_path = input("Enter new path (e.g. /Photos/vacation.jpg): ").strip()
+                    with manager.io_lock:
+                        old_meta = manager.vaultdb.get_meta(uuid, v_ts)
+                    old_path = old_meta["virtual_path"] if old_meta else ""
+                    ext = VaultDatabase.file_extension(old_path)
+                    new_path = input(f"Enter new path, keeping the extension {ext or '(none)'} "
+                                     f"(e.g. /Photos/vacation{ext}): ").strip()
                     if new_path and not fits_path_limit(new_path):
                         input(f"[!] Path is longer than {VaultDatabase.MAX_PATH_BYTES} bytes. Press Enter.")
+                    elif new_path and old_meta and not VaultDatabase.keeps_extension(old_path, new_path):
+                        input(f"[!] Renaming cannot change a file's extension ({ext or 'none'}). Press Enter.")
                     elif new_path:
                         if not new_path.startswith('/'):
                             new_path = '/' + new_path

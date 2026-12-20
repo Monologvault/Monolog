@@ -260,11 +260,82 @@ class VaultDatabase:
             self.cursor.execute(query, (safe_virtual_path, safe_filename, new_v_ts, uuid, v_ts))
             self.db.commit()
         
+    @staticmethod
+    def file_extension(virtual_path: str) -> str:
+        """The extension of the file name at the end of a path, split the way
+        assign_name() splits it: '/a/b.tar.gz' -> '.gz', '/a/.bashrc' -> '',
+        '/a/notes' -> ''."""
+        name = virtual_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        return os.path.splitext(name)[1]
+
+    @classmethod
+    def keeps_extension(cls, old_path: str, new_path: str) -> bool:
+        """True if new_path's file name has the same extension as old_path's
+        (none for none) and a name in front of it. A renamed file keeps its type."""
+        return cls.file_extension(new_path) == cls.file_extension(old_path)
+
+    def rename_file(self, uuid: bytes, v_ts: int, new_v_ts: int, new_virtual_path: str,
+                    keep_extension: bool = True) -> str:
+        """Renames (or moves) one file: the row at v_ts is archived at new_v_ts and
+        a new active row at new_v_ts gets the new path (with a ' (1)' suffix if the
+        path is taken). Returns the path used.
+
+        Only the name in front of the extension can change. With keep_extension,
+        a new path whose extension differs from the old one (changed, added or
+        removed) is refused with ValueError before anything is written."""
+        old_meta = self.get_meta(uuid, v_ts)
+        if not old_meta:
+            raise FileNotFoundError("Original file metadata not found")
+        if keep_extension and not self.keeps_extension(old_meta["virtual_path"], new_virtual_path):
+            raise ValueError(f"Renaming cannot change a file's extension "
+                             f"({self.file_extension(old_meta['virtual_path']) or 'none'})")
+
+        safe_path = self.assign_name(new_virtual_path)
+        self.check_path_length(safe_path)
+
+        self.delete_file(uuid, v_ts, new_v_ts)
+        self.inmo_file(uuid, new_v_ts, safe_path, {
+            "size_bytes": old_meta["size_bytes"],
+            "created_at": old_meta["created_at"],
+            "is_active": True,
+        })
+        return safe_path
+
     def get_meta(self, uuid: bytes, v_ts: int) -> dict:
         query = 'SELECT * from files where uuid = ? AND v_ts = ?'
         self.cursor.execute(query, (uuid, v_ts))
         row = self.cursor.fetchone()
         return dict(row) if row else None
+
+    def search_active(self, folder: str, text: str, limit: int = 10000) -> list:
+        """Read-only search for the GUI's search box: the newest version of
+        every file that is not deleted, under folder (and its subfolders),
+        whose path below folder contains text, ignoring case. Rows: uuid,
+        v_ts, virtual_path, size_bytes; at most limit, sorted by path.
+        Deleted files never match (is_active = 0)."""
+        if not folder.endswith("/"):
+            folder += "/"
+        needle = text.strip().lower()
+        if not needle:
+            return []
+        if not getattr(self, "_search_ready", False):
+            # Same test as the file list's filter (str.lower, any language),
+            # which SQLite's own LIKE / lower() only do for ASCII.
+            self.db.create_function("monolog_contains", 2,
+                                    lambda hay, sub: sub in (hay or "").lower(), deterministic=True)
+            self._search_ready = True
+        rows = self.db.execute('''
+            SELECT f.uuid, f.v_ts, f.virtual_path, f.size_bytes
+            FROM files AS f
+            JOIN (SELECT uuid, MAX(v_ts) AS v_ts FROM files WHERE is_active = 1 GROUP BY uuid) AS latest
+              ON f.uuid = latest.uuid AND f.v_ts = latest.v_ts
+            WHERE f.is_active = 1
+              AND substr(f.virtual_path, 1, ?) = ?
+              AND monolog_contains(substr(f.virtual_path, ?), ?)
+            ORDER BY f.virtual_path
+            LIMIT ?
+        ''', (len(folder), folder, len(folder) + 1, needle, limit)).fetchall()
+        return [dict(row) for row in rows]
 
     def get_complete_meta(self):
         query = 'SELECT * FROM files'

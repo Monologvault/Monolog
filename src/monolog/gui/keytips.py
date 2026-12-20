@@ -50,7 +50,7 @@ class KeyTips(QObject):
             badge.setAlignment(Qt.AlignCenter)
             badge.setAttribute(Qt.WA_TransparentForMouseEvents)
             badge.setStyleSheet(
-                f"QLabel#keyTip {{ background: {styles.TEXT}; color: white; border-radius: {px(3)}px;"
+                f"QLabel#keyTip {{ background: {styles.KEYTIP_BG}; color: {styles.KEYTIP_TEXT}; border-radius: {px(3)}px;"
                 f" font-size: {px(11)}px; font-weight: 600; padding: {px(1)}px {px(5)}px; }}")
             badge.adjustSize()
             if len(target) > 4 and target[4] is not None:

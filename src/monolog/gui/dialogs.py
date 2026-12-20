@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from monolog.gui.widgets import (
-    Label, PasswordField, apply_card_shadow, small_button, RowDelegate, ROLE_DOT,
+    ExtensionGuard, Label, PasswordField, apply_card_shadow, keeps_extension, small_button, RowDelegate, ROLE_DOT,
 )
 
 
@@ -342,6 +342,52 @@ class ChangePasswordDialog(SheetDialog):
         self.show_error(message)
 
 
+class RotateKeyDialog(SheetDialog):
+    """Settings > Rotate DEK (Sever & Isolate), CLI option 8, via ROTATE_DEK."""
+
+    submitted = Signal(str, str)                 # master password, PIN
+
+    def __init__(self, parent, vault_name: str, trusted: int):
+        super().__init__(parent, f"Rotate the key of {vault_name}",
+                         "Sever & Isolate: the vault is re-encrypted with a new data encryption key.",
+                         width=480, danger=True)
+        devices = f"all {trusted} trusted devices" if trusted > 1 else \
+            "the trusted device" if trusted == 1 else "any device you pair later"
+        self.add_text(f"Afterwards {devices} must pair with this vault again before they can sync. Files in "
+                      "the Recycle Bin are removed for good. The vault locks when it is done; open it again "
+                      "with the same password.", gap_after=8)
+        self.add_text("Large vaults take a while. Keep MonoLog open until it finishes.", "dialogSubtitle",
+                      gap_after=20)
+        self.master = self.add_field("Master Password", PasswordField(), gap_after=16)
+        self.weak = self.add_field("Weak Password / PIN", pin_field(), gap_after=0)
+        self.cancel = self.add_button("Cancel", left=True)
+        self.ok = self.add_button("Rotate key", "danger")
+        self.cancel.clicked.connect(self.reject)
+        self.ok.clicked.connect(self._submit)
+        self.master.returnPressed.connect(self.weak.setFocus)
+        self.weak.returnPressed.connect(self._submit)
+        QTimer.singleShot(0, self.master.setFocus)
+
+    def _submit(self):
+        if not self.master.text() or not self.weak.text():
+            return self.show_error("Enter the master password and PIN.")
+        self.set_busy(True)
+        self.submitted.emit(self.master.text(), self.weak.text())
+
+    def set_busy(self, busy: bool):
+        self.closable = not busy
+        for w in (self.master, self.weak, self.cancel, self.ok):
+            w.setEnabled(not busy)
+        self.ok.setText("Rotating…" if busy else "Rotate key")
+        if busy:
+            self.show_error("")
+
+    def fail(self, message: str):
+        self.set_busy(False)
+        self.weak.clear()
+        self.show_error(message)
+
+
 class RestoreDeletedDialog(SheetDialog):
     """Recycle Bin: files with no live version (CLI option 5)."""
 
@@ -524,15 +570,25 @@ class AboutDialog(SheetDialog):
 class ChoiceDialog(SheetDialog):
     """Buttons map to keys; result() of choose() is the key or None."""
 
-    def __init__(self, parent, title: str, message: str, choices, danger: bool = False, width: int = 480):
+    _PRIMARY = object()
+
+    def __init__(self, parent, title: str, message: str, choices, danger: bool = False, width: int = 480,
+                 default=_PRIMARY):
+        """default: the key whose button Enter presses (None for the cancel
+        button). Left out, it is the primary / danger button."""
         super().__init__(parent, title, width=width, danger=danger)
         self.add_text(message, gap_after=0)
         self.choice = None
         for key, text, role in choices:
             button = self.add_button(text, role, left=(key is None))
             button.clicked.connect(lambda _=False, k=key: self._pick(k))
-            if role in ("primary", "danger"):
-                button.setDefault(True)
+            if default is ChoiceDialog._PRIMARY:
+                button.setDefault(role in ("primary", "danger"))
+            else:
+                button.setDefault(key == default)
+                button.setAutoDefault(key == default)
+                if key == default:
+                    QTimer.singleShot(0, button.setFocus)
 
     def _pick(self, key):
         self.choice = key
@@ -540,11 +596,17 @@ class ChoiceDialog(SheetDialog):
 
 
 class TextInputDialog(SheetDialog):
+    """One line of text. extension (".jpg", or "" for a file without one) makes
+    it a file-name box: the extension cannot be edited (ExtensionGuard), and
+    the name in front of it is selected first."""
+
     def __init__(self, parent, title: str, subtitle: str, label: str, text: str = "",
-                 ok_text: str = "OK", select_stem: bool = False):
+                 ok_text: str = "OK", select_stem: bool = False, extension=None):
         super().__init__(parent, title, subtitle)
         self.field = self.add_field(label, PasswordField(secret=False), gap_after=0)
         self.field.setText(text)
+        self.extension = extension
+        self.guard = ExtensionGuard(self.field.edit, extension)
         cancel = self.add_button("Cancel", left=True)
         ok = self.add_button(ok_text, "primary")
         cancel.clicked.connect(self.reject)
@@ -553,7 +615,9 @@ class TextInputDialog(SheetDialog):
 
         def _focus():
             self.field.setFocus()
-            if select_stem and "." in text:
+            if extension is not None:
+                self.guard.select(0, self.guard.stem_end())
+            elif select_stem and "." in text:
                 self.field.edit.setSelection(0, text.rfind("."))
             else:
                 self.field.edit.selectAll()
@@ -562,6 +626,9 @@ class TextInputDialog(SheetDialog):
     def _submit(self):
         if not self.field.text().strip():
             return self.show_error("This cannot be empty.")
+        if not keeps_extension(self.value(), self.extension):
+            return self.show_error("Type a name in front of the extension." if self.extension
+                                   else "A file without an extension cannot be given one.")
         self.accept()
 
     def value(self) -> str:

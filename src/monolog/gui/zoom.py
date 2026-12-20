@@ -97,6 +97,13 @@ class Zoom(QObject):
             elif isinstance(w, QHeaderView):
                 self._later(w)
 
+    def set_stylesheet(self, stylesheet: str):
+        """Swap the app stylesheet (a theme change), keeping the zoom."""
+        if stylesheet == self.stylesheet:
+            return
+        self.stylesheet = stylesheet
+        self._apply_app_style()
+
     def _apply_app_style(self):
         font = self.app.font()
         font.setPixelSize(px(self.font_px))
@@ -265,25 +272,27 @@ class Zoom(QObject):
                 changed = True
         rec["spacing:set"] = want
 
-        # Spacers from addSpacing(). A list of [spacer, design size, size set].
-        known = rec.get("spacers", [])
-        spacers = []
+        # Spacers from addSpacing(), as {index: [design size, size set]}. Only
+        # plain numbers are kept: a spacer object in the record would be read
+        # back after Qt freed it (layouts rebuilt on refresh) and crash.
+        known = rec.get("spacers", {})
+        spacers = {}
         for i in range(layout.count()):
             item = layout.itemAt(i)
             spacer = item.spacerItem()
             if spacer is not None:
                 hint = spacer.sizeHint()
                 current = (hint.width(), hint.height())
-                entry = next((e for e in known if e[0] is spacer), None)
-                if entry is None or entry[2] != current:
-                    entry = [spacer, current, current]
-                want = (_scale(entry[1][0], f), _scale(entry[1][1], f))
+                entry = known.get(str(i))
+                if entry is None or tuple(entry[1]) != current:
+                    entry = [current, current]
+                design = tuple(entry[0])
+                want = (_scale(design[0], f), _scale(design[1], f))
                 if want != current:
                     policy = spacer.sizePolicy()
                     spacer.changeSize(want[0], want[1], policy.horizontalPolicy(), policy.verticalPolicy())
                     changed = True
-                entry[2] = want
-                spacers.append(entry)
+                spacers[str(i)] = [design, want]
             elif item.layout() is not None:
                 self._fit_layout(item.layout(), f)
         rec["spacers"] = spacers
@@ -303,6 +312,12 @@ def install(app: QApplication, stylesheet: str, font_px: int) -> Zoom:
 def set_factor(f: float):
     if _engine is not None:
         _engine.set_factor(f)
+
+
+def set_stylesheet(stylesheet: str):
+    """The app stylesheet at design sizes, as passed to install()."""
+    if _engine is not None:
+        _engine.set_stylesheet(stylesheet)
 
 
 def set_fixed(widget: QWidget, width: int = None, height: int = None):
@@ -325,6 +340,17 @@ def set_fixed(widget: QWidget, width: int = None, height: int = None):
     _engine.fit(widget)
 
 
+def forget_spacers(layout):
+    """Call before taking the items out of a layout to rebuild it (Customize
+    Ribbon): Zoom's record holds the layout's spacers, which Qt frees once
+    they are taken out. Spacers added afterwards are recorded afresh, at the
+    design size they are given."""
+    rec = layout.property(_RECORD)
+    if rec and "spacers" in rec:
+        rec.pop("spacers")
+        layout.setProperty(_RECORD, rec)
+
+
 def refit(widget: QWidget):
     """Re-apply the zoom to widget and everything inside it. Call it after GUI
     code changes design sizes of widgets that are already on screen (a ribbon
@@ -337,4 +363,4 @@ def refit(widget: QWidget):
         _engine.fit(child)
 
 
-__all__ = ["factor", "px", "scale_css", "install", "set_factor", "set_fixed", "refit", "Zoom"]
+__all__ = ["factor", "px", "scale_css", "install", "set_factor", "set_stylesheet", "set_fixed", "forget_spacers", "refit", "Zoom"]

@@ -16,7 +16,7 @@ What goes:
   * Ghost Mode temp folders a crash left behind (overwritten, then deleted);
   * the log, the Home page's vault list, stale lock files and used
     (.restored) backups;
-  * the app settings file (settings.json in the app data folder: zoom).
+  * the app settings file (settings.json in the app data folder: zoom, theme, view, ribbon layout and automatic defragment).
 """
 import json
 import os

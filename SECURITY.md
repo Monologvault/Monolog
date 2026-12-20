@@ -6,7 +6,7 @@
 > MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
 >
-> This file describes **MonoLog Vault 0.1.2 (Alpha)**. The known issues of every release,
+> This file describes **MonoLog Vault 0.1.3 (Alpha)**. The known issues of every release,
 > including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
@@ -49,8 +49,8 @@ change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.2 (Alpha), the latest release | Yes |
-| 0.1.1 (Alpha) and anything older | No: please update |
+| 0.1.3 (Alpha), the latest release | Yes |
+| 0.1.2 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -73,7 +73,7 @@ change between releases.
 
 ## Known issues
 
-These are open in 0.1.2 (Alpha), as they were in 0.1.1. Every item is described in detail, with file and function names, in
+These are open in 0.1.3 (Alpha), as they were in 0.1.2. Every item is described in detail, with file and function names, in
 [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
 - **Observed** means it happened in our tests.
 - **Possible** means it is present in the code but has not been exercised.
@@ -116,6 +116,7 @@ These are open in 0.1.2 (Alpha), as they were in 0.1.1. Every item is described 
 | M10 | **The device's private key in the OS keyring is readable by any program running as the same user.** | Possible |
 | M11 | **A clone can abort because of a console encoding error.** | Observed earlier (mitigated in GUI) |
 | M12 | **Trust is not saved after cloning onto a fresh device.** | Observed earlier (mitigated in GUI) |
+| M13 | **Deleting a file again within a second of restoring it fails, and leaves the vault's two maps out of step.** Version timestamps are whole seconds. If one file is deleted, restored and deleted again within the same second, the second delete stops with a database error and the file stays in place. Before the error, the chunk map has already been changed to point the earlier deleted version at the restored copy. Restore copies the same encrypted chunks, so the contents match, but the two maps no longer agree. | Observed |
 
 ### Low
 
@@ -136,7 +137,7 @@ These are open in 0.1.2 (Alpha), as they were in 0.1.1. Every item is described 
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.2). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.3). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
 | D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
 | D3 | **The bundled liboqs is built locally and cannot yet be traced to its exact source.** The 0.1.0 build ships a liboqs that reports version 0.15.0, but the source checkout on the build machine was at 0.14.0. Release builds should compile liboqs from a pinned, verified tag. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |

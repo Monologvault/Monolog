@@ -5,21 +5,24 @@ spacings taken from the frame coordinates). The window knows nothing about
 the vault: it renders what the controller hands it and emits a Qt Signal for
 every user action.
 """
-from PySide6.QtCore import QEvent, QItemSelectionModel, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QItemSelectionModel, QMimeData, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QDrag, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication,
-    QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
-    QMainWindow, QMenu, QPushButton, QScrollArea, QStackedLayout, QStackedWidget,
+    QApplication, QButtonGroup, QComboBox,
+    QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QListView, QListWidget,
+    QListWidgetItem, QMainWindow, QMenu, QPushButton, QScrollArea, QStackedLayout, QStackedWidget,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QLabel,
 )
 
 from monolog import APP_TITLE, VERSION_LABEL  # window title, defined once in monolog/__init__.py
+from monolog.gui import theme
 from monolog.gui.keytips import KeyTips
-from monolog.gui.zoom import factor, px, set_fixed
+from monolog.gui.pages import FilePage, SettingsPage
+from monolog.gui.zoom import factor, forget_spacers, px, refit, set_fixed
 from monolog.gui.widgets import (
-    ROLE_DOT, ROLE_PAYLOAD, ClickableFrame, Label, ProgressCard, RibbonButton,
-    RibbonGroup, RowDelegate, SvgIcon, VSep, icon, icon_button, repolish, small_button,
+    ROLE_DELETED, ROLE_DOT, ROLE_HEADER, ROLE_PAYLOAD, ClickableFrame, EditableName, Label, ProgressCard,
+    RibbonButton, RibbonGroup, RowDelegate, SvgIcon, VSep, WrapText, icon, icon_button, repolish, small_button,
+    token,
 )
 
 class PageStack(QStackedWidget):
@@ -73,7 +76,11 @@ class TitleBar(QFrame):
 
 
 class StatusBar(QFrame):
-    """26 px bar: counts on the left, mesh state on the right."""
+    """26 px bar: counts on the left, mesh state on the right. It never makes
+    the window wider: when the labels do not fit (a narrow window, a large
+    zoom), the right side drops its optional labels in the order given to
+    set_right(), then the last message on the left is cut short with "…"
+    (its full text in the tooltip)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -90,16 +97,20 @@ class StatusBar(QFrame):
         lay.addStretch(1)
         lay.addLayout(self._right)
         self.left_labels, self.right_labels = [], []
+        self._drop = []
 
     @staticmethod
     def _fill(layout, labels, texts):
         while len(labels) < len(texts):
             label = Label("", "statusText")
+            label.setMinimumWidth(1)           # the bar decides what fits, not the labels
             labels.append(label)
             layout.addWidget(label)
         for label, text in zip(labels, texts + [""] * (len(labels) - len(texts))):
             tone = "warn" if text.startswith("!") else ""
-            label.setText(text.lstrip("!"))
+            label.full_text = text.lstrip("!")
+            label.setText(label.full_text)
+            label.setToolTip("")
             label.setVisible(bool(text))
             if label.property("tone") != tone:
                 label.setProperty("tone", tone)
@@ -107,9 +118,55 @@ class StatusBar(QFrame):
 
     def set_left(self, texts):
         self._fill(self._left, self.left_labels, list(texts))
+        self._fit()
 
-    def set_right(self, texts):
-        self._fill(self._right, self.right_labels, list(texts))
+    def set_right(self, texts, drop=()):
+        """drop: indexes into texts, in the order they may be hidden for room."""
+        texts = list(texts)
+        self._fill(self._right, self.right_labels, texts)
+        self._drop = [self.right_labels[i] for i in drop if 0 <= i < len(texts)]
+        self._fit()
+
+    def _fit(self):
+        lay = self.layout()
+        m = lay.contentsMargins()
+        room = self.width() - m.left() - m.right()
+        left = [label for label in self.left_labels if getattr(label, "full_text", "")]
+        right = [label for label in self.right_labels if getattr(label, "full_text", "")]
+        for label in left + right:
+            if label.text() != label.full_text:
+                label.setText(label.full_text)
+                label.setToolTip("")
+
+        def span(labels, gap):
+            return sum(label.sizeHint().width() for label in labels) + gap * max(0, len(labels) - 1)
+
+        def need():
+            return span(left, self._left.spacing()) + span(shown, self._right.spacing()) + \
+                (lay.spacing() if left and shown else 0)
+
+        shown = list(right)
+        for label in self._drop:
+            if need() <= room:
+                break
+            if label in shown:
+                shown.remove(label)
+        for label in right:
+            label.setVisible(label in shown)
+        over = need() - room
+        if over > 0 and left:
+            last = left[-1]
+            pad = last.sizeHint().width() - last.fontMetrics().horizontalAdvance(last.full_text)
+            width = max(0, last.fontMetrics().horizontalAdvance(last.full_text) - over - pad)
+            last.setText(last.fontMetrics().elidedText(last.full_text, Qt.ElideRight, width))
+            last.setToolTip(last.full_text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def apply_zoom(self, _factor=None):
+        QTimer.singleShot(0, self._fit)
 
 
 # ---------------------------------------------------------------------------
@@ -222,11 +279,12 @@ class WelcomePage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("welcomePage")
+        self.setAttribute(Qt.WA_StyledBackground, True)     # the theme tints Home
         page = QVBoxLayout(self)
         page.setContentsMargins(0, 0, 0, 0)
         page.setSpacing(0)
-        self.title_bar = TitleBar()
-        page.addWidget(self.title_bar)
+        self.title_bar = TitleBar(self)
+        self.title_bar.hide()              # 0.1.3: the window's own title already says MonoLog Vault
 
         body = QVBoxLayout()
         body.setContentsMargins(80, 36, 80, 24)
@@ -516,41 +574,88 @@ class Ribbon(QFrame):
     def apply_zoom(self, _factor=None):
         QTimer.singleShot(0, self.fit)        # after the zoom pass has resized the buttons
 
+    # -- groups, by id, so Customize Ribbon can hide and reorder them ------------
+    def _start(self):
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 13, 0)
+        lay.setSpacing(0)
+        self._groups = {}                     # id -> (RibbonGroup, VSep, {button id: widget}, trailing)
+        self._order = []
+        return lay
+
+    def _group(self, gid: str, caption: str, buttons, trailing: bool = False, **kwargs):
+        """buttons: [(id, widget)]. Returns the RibbonGroup."""
+        group = RibbonGroup(caption, [w for _, w in buttons], **kwargs)
+        self._groups[gid] = (group, VSep(), dict(buttons), trailing)
+        self._order.append(gid)
+        return group
+
+    def _finish(self):
+        self.apply_layout({"groups": [{"id": g, "visible": True,
+                                       "buttons": [{"id": b, "visible": True} for b in self._groups[g][2]]}
+                                      for g in self._order]})
+
+    def button(self, bid: str):
+        return next((g[2][bid] for g in self._groups.values() if bid in g[2]), None)
+
+    def apply_layout(self, tab: dict):
+        """tab: one tab of ribbon_layout (its "groups"). Groups and buttons in
+        that order; hidden ones stay alive (their shortcuts still work)."""
+        lay = self.layout()
+        forget_spacers(lay)
+        while lay.count():
+            lay.takeAt(0)
+        normal, trailing = [], []
+        for g in tab["groups"]:
+            if g["id"] not in self._groups:
+                continue
+            group, sep, buttons, is_trailing = self._groups[g["id"]]
+            shown = group.arrange([(buttons[b["id"]], b["visible"]) for b in g["buttons"] if b["id"] in buttons])
+            visible = g["visible"] and shown > 0
+            group.setVisible(visible)
+            sep.setVisible(visible)
+            (trailing if is_trailing else normal).append((group, sep))
+        for group, sep in normal:
+            lay.addWidget(group)
+            lay.addWidget(sep, 0, Qt.AlignVCenter)
+        lay.addStretch(1)
+        for group, sep in trailing:
+            lay.addWidget(sep, 0, Qt.AlignVCenter)
+            lay.addSpacing(5)
+            lay.addWidget(group)
+        self._full_width = 0
+        self.compact = False
+        self._apply_mode()
+        refit(self)
+        QTimer.singleShot(0, self.fit)
+
 
 class HomeRibbon(Ribbon):
     def __init__(self, parent=None):
         super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 0, 13, 0)
-        lay.setSpacing(0)
-
+        self._start()
         self.ingest_file = RibbonButton("Ingest File", "ingest_file.svg")
         self.ingest_folder = RibbonButton("Ingest Folder", "ingest_folder.svg")
         self.new_folder = RibbonButton("New Folder", "new_folder.svg")
-        lay.addWidget(RibbonGroup("Add to vault", [self.ingest_file, self.ingest_folder, self.new_folder]))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
-
         self.open = RibbonButton("Open", "open.svg")
         self.export = RibbonButton("Export", "export.svg")
-        lay.addWidget(RibbonGroup("Open and export", [self.open, self.export]))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
-
         self.rename = RibbonButton("Rename", "rename.svg")
+        self.recycle = RibbonButton("Move to\nRecycle Bin", "recycle.svg", width=90)
+        self.restore = RibbonButton("Restore\nDeleted", "restore.svg")
         self.ingest_file.setToolTip("Ingest files into this folder (Alt, H, I)")
         self.ingest_folder.setToolTip("Ingest a folder into this folder (Alt, H, G)")
         self.new_folder.setToolTip("New folder (Alt, H, N)")
         self.open.setToolTip("Open the selected file (Enter)")
         self.export.setToolTip("Export the selection to a folder on this computer (Alt, H, E)")
         self.rename.setToolTip("Rename the selected file or folder (F2)")
-        self.recycle = RibbonButton("Move to\nRecycle Bin", "recycle.svg", width=90)
-        self.restore = RibbonButton("Restore\nDeleted", "restore.svg")
         self.restore.setToolTip("Bring back files that were moved to the Recycle Bin (Alt, H, U)")
         self.recycle.setToolTip("Move the selection to the Recycle Bin (Delete)")
-        lay.addWidget(RibbonGroup("Organize", [self.rename, self.recycle, self.restore]))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
-        lay.addStretch(1)
+        self._group("add", "Add to vault", [("ingest_file", self.ingest_file), ("ingest_folder", self.ingest_folder),
+                                            ("new_folder", self.new_folder)])
+        self._group("open", "Open and export", [("open", self.open), ("export", self.export)])
+        self._group("organize", "Organize", [("rename", self.rename), ("recycle", self.recycle),
+                                             ("restore", self.restore)])
 
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
         self.exit = QToolButton()
         self.exit.setObjectName("exitButton")
         self.exit.setText("Exit Vault")
@@ -560,11 +665,10 @@ class HomeRibbon(Ribbon):
         self.exit.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         self.exit.setFixedSize(96, 56)
         self.exit.setCursor(Qt.PointingHandCursor)
-        self.exit_group = RibbonGroup("Save and lock", [self.exit], pad=0, top=7)
+        self.exit_group = self._group("exit", "Save and lock", [("exit", self.exit)], trailing=True, pad=0, top=7)
         self.exit_group.setFixedWidth(114)
-        self.exit_group.layout().itemAt(0).setAlignment(Qt.AlignHCenter)
-        lay.addSpacing(5)
-        lay.addWidget(self.exit_group)
+        self.exit_group.row.setAlignment(Qt.AlignHCenter)
+        self._finish()
 
     def _extra_mode(self, icon_only: bool, low: bool):
         self.exit.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
@@ -572,28 +676,141 @@ class HomeRibbon(Ribbon):
         set_fixed(self.exit_group, width=60 if icon_only else 114)
 
 
+class RibbonCombo(QWidget):
+    """'Sort by' / 'Group by': a caption over a drop-down (View tab)."""
+
+    def __init__(self, caption: str, choices, extra=None, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 0)
+        lay.setSpacing(4)
+        self.caption = Label(caption, "comboCaption")
+        lay.addWidget(self.caption)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.combo = QComboBox()
+        self.combo.setObjectName("ribbonCombo")
+        self.combo.setFixedWidth(132)
+        for key, label in choices:
+            self.combo.addItem(label, key)
+        row.addWidget(self.combo)
+        if extra is not None:
+            row.addWidget(extra)
+        lay.addLayout(row)
+        lay.addStretch(1)
+
+    def key(self) -> str:
+        return self.combo.currentData()
+
+    def set_key(self, key: str):
+        i = self.combo.findData(key)
+        if i >= 0 and i != self.combo.currentIndex():
+            self.combo.blockSignals(True)
+            self.combo.setCurrentIndex(i)
+            self.combo.blockSignals(False)
+
+
+SORT_KEYS = (("name", "Name"), ("date", "Date modified"), ("size", "Size"), ("type", "Type"), ("sync", "Sync state"))
+GROUP_KEYS = (("none", "None"), ("sync", "Sync state"), ("type", "Type"), ("date", "Date modified"))
+STYLES = ("details", "icons", "list")
+
+
+class ViewRibbon(Ribbon):
+    """Panes, visual style, sort and group, soft-deleted files (0.1.3)."""
+    previewToggled = Signal(bool)
+    navToggled = Signal(bool)
+    checkboxesToggled = Signal(bool)
+    styleChosen = Signal(str)
+    sortChanged = Signal(str, bool)          # key, descending
+    groupChanged = Signal(str)
+    showDeletedToggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._start()
+        self.preview_pane = RibbonButton("Preview\nPane", "pane_preview.svg", toggle=True)
+        self.nav_pane = RibbonButton("Navigation\nPane", "pane_nav.svg", width=80, toggle=True)
+        self.checkboxes = RibbonButton("Item\nCheckboxes", "checkboxes.svg", width=80, toggle=True)
+        self.preview_pane.setToolTip("Show or hide the preview pane (Alt, V, P)")
+        self.nav_pane.setToolTip("Show the folder tree; drag files onto a folder to move them (Alt, V, N)")
+        self.checkboxes.setToolTip("Tick boxes to select several items (Alt, V, C)")
+        self._group("panes", "Panes and layout", [("preview_pane", self.preview_pane), ("nav_pane", self.nav_pane),
+                                                  ("checkboxes", self.checkboxes)])
+        self.details = RibbonButton("Details", "style_details.svg", toggle=True)
+        self.icons = RibbonButton("Large Icons", "style_icons.svg", width=80, toggle=True)
+        self.list = RibbonButton("List", "style_list.svg", toggle=True)
+        self.style_buttons = {"details": self.details, "icons": self.icons, "list": self.list}
+        self._styles = QButtonGroup(self)
+        self._styles.setExclusive(True)
+        for key, button in self.style_buttons.items():
+            self._styles.addButton(button)
+            button.clicked.connect(lambda _=False, k=key: self.styleChosen.emit(k))
+        self._group("styles", "Visual styles", [("details", self.details), ("icons", self.icons),
+                                                ("list", self.list)])
+        self.order = QToolButton()
+        self.order.setObjectName("orderButton")
+        self.order.setCheckable(True)
+        self.order.setFixedSize(26, 26)
+        self.order.setCursor(Qt.PointingHandCursor)
+        self.sort = RibbonCombo("Sort by", SORT_KEYS, extra=self.order)
+        self.group = RibbonCombo("Group by", GROUP_KEYS)
+        self._set_order_text(False)
+        self.sort.combo.currentIndexChanged.connect(lambda _i: self._emit_sort())
+        self.order.toggled.connect(lambda on: (self._set_order_text(on), self._emit_sort()))
+        self.group.combo.currentIndexChanged.connect(lambda _i: self.groupChanged.emit(self.group.key()))
+        self._group("sort", "Sort and group", [("sort", self.sort), ("group", self.group)], pad=4)
+        self.show_deleted = RibbonButton("Show\nSoft-Deleted", "show_deleted.svg", width=86, toggle=True)
+        self.show_deleted.setToolTip("Show deleted files, struck through; right-click one to restore it (Alt, V, D)")
+        self._group("filters", "Vault filters", [("show_deleted", self.show_deleted)])
+        self.preview_pane.toggled.connect(self.previewToggled)
+        self.nav_pane.toggled.connect(self.navToggled)
+        self.checkboxes.toggled.connect(self.checkboxesToggled)
+        self.show_deleted.toggled.connect(self.showDeletedToggled)
+        self._finish()
+
+    def _extra_mode(self, icon_only: bool, low: bool):
+        for combo in (self.sort, self.group):
+            combo.caption.setVisible(not low)
+            combo.layout().setContentsMargins(8, 4 if low else 8, 8, 0)
+
+    def _set_order_text(self, descending: bool):
+        self.order.setText("\u2193" if descending else "\u2191")
+        self.order.setToolTip("Descending: click for ascending" if descending else "Ascending: click for descending")
+
+    def _emit_sort(self):
+        self.sortChanged.emit(self.sort.key(), self.order.isChecked())
+
+    def set_state(self, view: dict):
+        """Show the saved choices without emitting anything."""
+        for button, on in ((self.preview_pane, view["preview"]), (self.nav_pane, view["nav"]),
+                           (self.checkboxes, view["checkboxes"]), (self.show_deleted, view["deleted"]),
+                           (self.order, view["desc"])):
+            button.blockSignals(True)
+            button.setChecked(on)
+            button.blockSignals(False)
+        self._set_order_text(view["desc"])
+        for key, button in self.style_buttons.items():
+            button.setChecked(key == view["style"])
+        self.sort.set_key(view["sort"])
+        self.group.set_key(view["group"])
+
+
 class MeshRibbon(Ribbon):
     def __init__(self, parent=None):
         super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 0, 13, 0)
-        lay.setSpacing(0)
-
+        self._start()
         self.auto_sync = RibbonButton("Auto-Sync\nRunning", "autosync.svg", width=86, height=70, toggle=True)
-        lay.addWidget(RibbonGroup("Every 15 seconds", [self.auto_sync], pad=11, top=4))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
+        self._group("autosync", "Every 15 seconds", [("auto_sync", self.auto_sync)], pad=11, top=4)
         self.beacon = RibbonButton("Pairing\nMode: Off", "beacon.svg", width=86, height=70, toggle=True)
         self.beacon.setToolTip("Pairing Mode (as in the CLI): lets a device pair with or clone this vault for 10 minutes")
-        lay.addWidget(RibbonGroup("Visibility", [self.beacon], pad=11, top=4))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
-
+        self._group("visibility", "Visibility", [("beacon", self.beacon)], pad=11, top=4)
         self.connect = RibbonButton("Connect\nto Peer", "connect.svg", width=80, height=66)
         self.trusted = RibbonButton("Trusted\nDevices", "trusted.svg", width=80, height=66)
         self.ledger = RibbonButton("Sync\nLedger", "ledger.svg", width=80, height=66)
         self.connect.setToolTip("Scan the local network for trusted peers and devices in pairing mode")
-        lay.addWidget(RibbonGroup("Peers", [self.connect, self.trusted, self.ledger], pad=8, top=4))
-        lay.addWidget(VSep(), 0, Qt.AlignVCenter)
-        lay.addStretch(1)
+        self._group("peers", "Peers", [("connect", self.connect), ("trusted", self.trusted), ("ledger", self.ledger)],
+                    pad=8, top=4)
+        self._finish()
 
     def set_state(self, auto_sync: bool, beacon: bool):
         # The Auto-Sync button is "checked" (highlighted) while sync is PAUSED:
@@ -647,23 +864,63 @@ class FileList(QTreeWidget):
         self._band_rect = None
         self._band_active = False
         self._band_add = False
+        # Dragging selected rows onto a folder in the navigation pane moves them.
+        self.move_drag = False
+        self._drag_from = None
+        self._drag_item = None
+
+    def set_checkboxes(self, on: bool):
+        self.itemDelegate().checkboxes = on
+        self.viewport().update()
+
+    def _on_checkbox(self, item, pos) -> bool:
+        if item is None or not self.itemDelegate().checkboxes or not item.flags() & Qt.ItemIsSelectable:
+            return False
+        rect = self.visualItemRect(item)
+        rect.setLeft(0)
+        box = self.itemDelegate().checkbox_rect(rect)
+        return box.adjusted(-px(5), -px(8), px(5), px(8)).contains(pos)
 
     # -- click-and-drag selection box -----------------------------------------
     # Painted straight onto the viewport after the rows, so the box and the
     # row highlights it selects are drawn in the same pass: no overlay widget
     # repainting out of step, and a solid line that cannot "crawl" as a dashed
     # pattern does when the rectangle resizes.
-    BAND_FILL = QColor(43, 111, 208, 36)
-    BAND_LINE = QColor("#2b6fd0")
 
     def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if event.button() == Qt.LeftButton and self._on_checkbox(item, pos):
+            # An item checkbox adds or removes that row, keeping the rest.
+            item.setSelected(not item.isSelected())
+            self.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+            return
+        if (event.button() == Qt.LeftButton and self.move_drag and item is not None and item.isSelected()
+                and not event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
+            # Pressed on the selection: wait to see whether this becomes a drag.
+            self._drag_from, self._drag_item = pos, item
+            self._band_origin = None
+            return
         super().mousePressEvent(event)
         if event.button() == Qt.LeftButton:
-            self._band_origin = event.position().toPoint()
+            self._band_origin = pos
             self._band_active = False
             self._band_add = bool(event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))
 
+    def _start_move_drag(self):
+        self._drag_from = self._drag_item = None
+        drag = QDrag(self)
+        data = QMimeData()
+        data.setData(MOVE_MIME, b"1")          # the rows themselves stay in the app
+        drag.setMimeData(data)
+        drag.exec(Qt.MoveAction)
+
     def mouseMoveEvent(self, event):
+        if self._drag_from is not None and event.buttons() & Qt.LeftButton:
+            if (event.position().toPoint() - self._drag_from).manhattanLength() >= \
+                    QApplication.startDragDistance():
+                self._start_move_drag()
+            return
         if self._band_origin is not None and event.buttons() & Qt.LeftButton:
             pos = event.position().toPoint()
             if not self._band_active and \
@@ -678,6 +935,13 @@ class FileList(QTreeWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._drag_from is not None:
+            # A click on the selection without a drag: select just that row.
+            item, self._drag_from, self._drag_item = self._drag_item, None, None
+            self.clearSelection()
+            item.setSelected(True)
+            self.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+            return
         self._set_band(None)
         self._band_origin = None
         self._band_active = False
@@ -698,11 +962,179 @@ class FileList(QTreeWidget):
             return
         p = QPainter(self.viewport())
         p.setRenderHint(QPainter.Antialiasing, False)
-        p.fillRect(band, self.BAND_FILL)
-        p.setPen(QPen(self.BAND_LINE, 0))           # cosmetic 1 px, pixel-aligned
+        p.fillRect(band, token("ACCENT_BAND"))
+        p.setPen(QPen(token("ACCENT"), 0))          # cosmetic 1 px, pixel-aligned
         p.setBrush(Qt.NoBrush)
         p.drawRect(band.adjusted(0, 0, -1, -1))
         p.end()
+
+
+MOVE_MIME = "application/x-monolog-move"
+
+
+class FileGrid(QListWidget):
+    """The file list as names only in columns (List) or as tiles with a
+    file-type icon (Large Icons). Items hold only the row's path, as in FileList."""
+    SIZES = {"icons": ((48, 48), (112, 92)), "list": ((18, 18), (240, 30))}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("fileGrid")
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.setMovement(QListView.Static)
+        self.setResizeMode(QListView.Adjust)
+        self.setUniformItemSizes(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.ElideMiddle)
+        self.setMouseTracking(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setDragDropMode(QAbstractItemView.NoDragDrop)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
+        self.mode = None
+        self.move_drag = False
+        self._drag_from = None
+        self.set_mode("icons")
+
+    def set_mode(self, mode: str):
+        if mode == self.mode:
+            return
+        self.mode = mode
+        icons = mode == "icons"
+        self.setViewMode(QListView.IconMode if icons else QListView.ListMode)
+        self.setFlow(QListView.LeftToRight if icons else QListView.TopToBottom)
+        self.setWrapping(True)
+        self.setSpacing(4 if icons else 0)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setViewportMargins(8, 8, 8, 8) if icons else self.setViewportMargins(8, 4, 8, 4)
+        size, _grid = self.SIZES[mode]
+        self.setIconSize(QSize(*size))
+        self.apply_zoom()
+        refit(self)
+
+    def apply_zoom(self, _factor=None):
+        w, h = self.SIZES[self.mode][1]
+        self.setGridSize(QSize(px(w), px(h)))
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if (event.button() == Qt.LeftButton and self.move_drag and item is not None and item.isSelected()
+                and not event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
+            self._drag_from = pos
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_from is not None and event.buttons() & Qt.LeftButton:
+            if (event.position().toPoint() - self._drag_from).manhattanLength() >= \
+                    QApplication.startDragDistance():
+                self._drag_from = None
+                drag = QDrag(self)
+                data = QMimeData()
+                data.setData(MOVE_MIME, b"1")
+                drag.setMimeData(data)
+                drag.exec(Qt.MoveAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_from is not None:
+            self._drag_from = None
+            item = self.itemAt(event.position().toPoint())
+            if item is not None:
+                self.clearSelection()
+                item.setSelected(True)
+                self.setCurrentItem(item, QItemSelectionModel.NoUpdate)
+            return
+        super().mouseReleaseEvent(event)
+
+
+class NavTree(QTreeWidget):
+    """View > Navigation Pane: every folder of the vault. Click to open one;
+    drop selected files on one to move them there (through the skewer, as
+    Cut and Paste does)."""
+    navigate = Signal(str)
+    moveRequested = Signal(str)               # destination folder
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("navTree")
+        self.setHeaderHidden(True)
+        self.setColumnCount(1)
+        self.setIndentation(16)
+        self.setUniformRowHeights(True)
+        self.setFixedWidth(220)
+        self.setTextElideMode(Qt.ElideRight)     # long names end in "…"; no sideways scrolling
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.header().setStretchLastSection(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setIconSize(QSize(16, 16))
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.itemClicked.connect(lambda item, _c: self.navigate.emit(item.data(0, ROLE_PAYLOAD)))
+        self._items = {}
+        self._drop_item = None
+
+    def set_folders(self, folders, current: str):
+        """folders: every folder path ('/a/', '/a/b/'). Keeps what was expanded."""
+        expanded = {p for p, it in self._items.items() if it.isExpanded()} or {"/"}
+        self.blockSignals(True)
+        self.clear()
+        self._items = {}
+        root = QTreeWidgetItem(["Vault"])
+        root.setData(0, ROLE_PAYLOAD, "/")
+        root.setIcon(0, icon("row_folder.svg"))
+        self.addTopLevelItem(root)
+        self._items["/"] = root
+        for path in sorted(set(folders) - {"/"}, key=lambda p: p.lower()):
+            parent_path = path.rstrip("/").rsplit("/", 1)[0] + "/"
+            parent = self._items.get(parent_path, root)
+            item = QTreeWidgetItem([path.rstrip("/").rsplit("/", 1)[-1]])
+            item.setData(0, ROLE_PAYLOAD, path)
+            item.setIcon(0, icon("row_folder.svg"))
+            item.setToolTip(0, path)
+            parent.addChild(item)
+            self._items[path] = item
+        # The open folder is always visible.
+        p = current
+        while p and p != "/":
+            p = p.rstrip("/").rsplit("/", 1)[0] + "/"
+            expanded.add(p)
+        for path, item in self._items.items():
+            item.setExpanded(path in expanded)
+        if current in self._items:
+            self.setCurrentItem(self._items[current])
+        self.blockSignals(False)
+
+    def _target(self, event):
+        item = self.itemAt(event.position().toPoint())
+        return item.data(0, ROLE_PAYLOAD) if item is not None else None
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MOVE_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(MOVE_MIME) and self._target(event):
+            item = self.itemAt(event.position().toPoint())
+            if item is not self._drop_item:
+                self._drop_item = item
+                self.setCurrentItem(item)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        target = self._target(event)
+        self._drop_item = None
+        if event.mimeData().hasFormat(MOVE_MIME) and target:
+            event.acceptProposedAction()
+            self.moveRequested.emit(target)
 
 
 class ExplorerView(QWidget):
@@ -711,7 +1143,11 @@ class ExplorerView(QWidget):
     contextMenu = Signal(object, object)      # global pos, payloads
     dropped = Signal(list)
     searchChanged = Signal(str)
+    searchRequested = Signal(str)             # Enter or the magnifier: search now
     previewToggled = Signal(bool)
+    selectionChanged = Signal()
+    moveRequested = Signal(str)               # move the selection into this folder (navigation pane)
+    previewRenamed = Signal(str)              # a new name typed in the preview pane's title
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -737,6 +1173,12 @@ class ExplorerView(QWidget):
         self.search.setObjectName("search")
         self.search.setFixedWidth(260)
         self.search.setClearButtonEnabled(True)
+        self.search.setToolTip("Search this folder and its subfolders (Ctrl+F). Enter or the magnifier searches "
+                               "now; typing searches after a short pause. Deleted files are not included.")
+        self.search_action = self.search.addAction(icon("search.svg"), QLineEdit.LeadingPosition)
+        self.search_action.setToolTip("Search")
+        self.search_action.triggered.connect(lambda: self.searchRequested.emit(self.search.text()))
+        self.search.returnPressed.connect(lambda: self.searchRequested.emit(self.search.text()))
         self.search.textChanged.connect(self.searchChanged)
         al.addWidget(self.search)
         root.addWidget(address)
@@ -747,6 +1189,12 @@ class ExplorerView(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(0)
 
+        self.nav = NavTree()
+        self.nav.navigate.connect(self.navigate)
+        self.nav.moveRequested.connect(self.moveRequested)
+        self.nav.hide()
+        grid.addWidget(self.nav, 0, 0)
+
         self.explorer = QFrame()
         self.explorer.setObjectName("explorer")
         self.explorer.setAcceptDrops(True)
@@ -756,15 +1204,22 @@ class ExplorerView(QWidget):
         self.list = FileList()
         self.list.itemDoubleClicked.connect(self._double_clicked)
         self.list.customContextMenuRequested.connect(self._context_menu)
+        self.list.itemSelectionChanged.connect(self.selectionChanged)
         el.addWidget(self.list, 1)
+        self.grid = FileGrid()
+        self.grid.itemDoubleClicked.connect(lambda item: self._double_clicked(item, 0))
+        self.grid.customContextMenuRequested.connect(self._context_menu)
+        self.grid.itemSelectionChanged.connect(self.selectionChanged)
+        self.grid.hide()
+        el.addWidget(self.grid, 1)
         self.drop_hint = Label("Drop files or folders here to ingest them into this folder", "dropHint")
         self.drop_hint.setContentsMargins(16, 6, 0, 0)
         el.addWidget(self.drop_hint)
-        grid.addWidget(self.explorer, 0, 0)
+        grid.addWidget(self.explorer, 0, 1)
 
         self.preview = self._build_preview()
-        grid.addWidget(self.preview, 0, 1)
-        grid.setColumnStretch(0, 1)
+        grid.addWidget(self.preview, 0, 2)
+        grid.setColumnStretch(1, 1)
 
         self.cards = QWidget()
         self.cards.setAttribute(Qt.WA_TranslucentBackground)
@@ -778,14 +1233,17 @@ class ExplorerView(QWidget):
         self.ingest_card.hide()
         self.mesh_card.hide()
         self.cards.hide()
-        grid.addWidget(self.cards, 0, 0, 1, 2, Qt.AlignRight | Qt.AlignBottom)
+        grid.addWidget(self.cards, 0, 0, 1, 3, Qt.AlignRight | Qt.AlignBottom)
         root.addWidget(content, 1)
 
         self.current_path = "/"
         self._payloads = {}
+        self._rows = []
         self._thumb_source = None
         self.drops_enabled = True
+        self.style = "details"
         self.setAcceptDrops(True)
+        theme.notifier().changed.connect(lambda: self.set_rows(self._rows))
 
     # -- zoom (see zoom.py): the thumbnail is a pixmap, so render it again -------
     def apply_zoom(self, _factor=None):
@@ -832,7 +1290,9 @@ class ExplorerView(QWidget):
         tl.addWidget(self.thumb_placeholder, 0, Qt.AlignCenter)
         bl.addWidget(self.thumbnail)
         bl.addSpacing(12)
-        self.preview_name = Label("", "previewName", wrap=True)
+        self.preview_name = EditableName("previewName")
+        self.preview_name.setToolTip("Click to rename")
+        self.preview_name.renamed.connect(self.previewRenamed)
         bl.addWidget(self.preview_name)
         bl.addSpacing(16)
         self.preview_grid = QGridLayout()
@@ -857,23 +1317,92 @@ class ExplorerView(QWidget):
         self._preview_open = True          # the user's choice (the toggle button)
         self._pane_forced = False          # opened by hand although the window is narrow
         self._pane_width = 300
+        self._nav_on = False               # View > Navigation Pane (the window may still be too narrow)
+        self._nav_width = 220
         self._thumb_size = (266, 168)      # design px the thumbnail pixmap is scaled to
         self.set_preview(None)
         return pane
 
     def _toggle_preview(self):
-        if self._pane_shown():
-            self._preview_open, self._pane_forced = False, False
-        else:
-            self._preview_open, self._pane_forced = True, not self._pane_room()
-        self._fit_pane()
+        self.set_preview_open(not self._pane_shown())
         self.previewToggled.emit(self._preview_open)
+
+    def set_preview_open(self, on: bool, by_hand: bool = True):
+        """View > Preview Pane, and the pane's own button. by_hand=False (the
+        saved choice, restored at start) never forces it open on a narrow window."""
+        if on:
+            self._preview_open, self._pane_forced = True, by_hand and not self._pane_room()
+        else:
+            self._preview_open, self._pane_forced = False, False
+        self._fit_pane()
+
+    def preview_open(self) -> bool:
+        return self._preview_open
+
+    # -- View tab: navigation pane, checkboxes, visual style -------------------
+    def set_nav_visible(self, on: bool):
+        self._nav_on = on
+        self.list.move_drag = self.grid.move_drag = on
+        self._fit_pane()
+
+    def set_checkboxes(self, on: bool):
+        self.list.set_checkboxes(on)
+
+    def set_style(self, style: str):
+        """details (the table), list (names in columns) or icons (tiles)."""
+        if style not in ("details", "list", "icons") or style == self.style:
+            return
+        selected = {p["path"] for p in self.selected_payloads()}
+        self.style = style
+        if style != "details":
+            self.grid.set_mode(style)
+        self.list.setVisible(style == "details")
+        self.grid.setVisible(style != "details")
+        self.set_rows(self._rows, keep_selection=False, select=selected)
+
+    def view(self):
+        """The widget showing the rows: the table or the grid."""
+        return self.list if self.style == "details" else self.grid
+
+    def row_count(self) -> int:
+        return sum(1 for r in self._rows if not r.get("header"))
+
+    def set_folders(self, folders, current: str):
+        if self.nav.isVisible():
+            self.nav.set_folders(folders, current)
+        self._folders = (folders, current)
+
+    def refresh_nav(self):
+        folders, current = getattr(self, "_folders", ([], "/"))
+        self.nav.set_folders(folders, current)
 
     # -- fitting the window: the preview pane narrows, then folds ----------------
     LIST_MIN, PANE_WIDTH, PANE_MIN, PANE_FOLDED = 460, 300, 200, 44     # design px
 
+    NAV_WIDTH, NAV_MIN = 220, 150
+
+    def _list_room(self) -> float:
+        """Design px left for the file list and preview pane."""
+        return self.width() / factor() - (self._nav_width if self.nav.isVisibleTo(self) else 0)
+
+    def _fit_nav(self):
+        """The navigation pane gives way after the preview pane has folded:
+        220 px, down to 150, then hidden until the window is wide enough again
+        (the View tab choice stays on)."""
+        nav = 0
+        if self._nav_on:
+            spare = self.width() / factor() - self.LIST_MIN - self.PANE_FOLDED
+            nav = int(min(self.NAV_WIDTH, spare)) if spare >= self.NAV_MIN else 0
+        if nav and nav != self._nav_width:
+            self._nav_width = nav
+            set_fixed(self.nav, width=nav)
+        if bool(nav) != self.nav.isVisibleTo(self):
+            self.nav.setVisible(bool(nav))
+            if nav:
+                self.refresh_nav()
+
     def _pane_room(self) -> bool:
-        return self.width() / factor() - self.LIST_MIN >= self.PANE_MIN
+        return self._list_room() - self.LIST_MIN >= self.PANE_MIN
 
     def _pane_shown(self) -> bool:
         return self._preview_open and (self._pane_room() or self._pane_forced)
@@ -882,7 +1411,8 @@ class ExplorerView(QWidget):
         """The file list keeps at least 460 px (x zoom). The pane gives way first:
         300 px when there is room, down to 200, then folded to its 44 px strip
         (its button opens it again). The search box narrows on small windows."""
-        width_design = self.width() / factor()
+        self._fit_nav()
+        width_design = self._list_room()
         shown = self._pane_shown()
         pane = int(min(self.PANE_WIDTH, max(width_design - self.LIST_MIN, self.PANE_MIN))) if shown \
             else self.PANE_FOLDED
@@ -911,6 +1441,7 @@ class ExplorerView(QWidget):
         while self.preview_grid.count():
             item = self.preview_grid.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
         has = bool(details)
         self.preview_empty.setVisible(not has)
@@ -920,6 +1451,10 @@ class ExplorerView(QWidget):
         if not has:
             return
         self.preview_name.setText(details["name"])
+        self.preview_name.renamable = bool(details.get("renamable"))
+        self.preview_name.set_extension(details.get("extension"))     # files keep theirs; None for folders
+        self.preview_name.setToolTip("Click to rename; double-click selects the name" if self.preview_name.renamable
+                                     else "")
         for r, (key, value, dot) in enumerate(details["rows"]):
             self.preview_grid.addWidget(Label(key, "previewKey"), r, 0, Qt.AlignTop)
             if dot:
@@ -932,9 +1467,7 @@ class ExplorerView(QWidget):
                 hl.addStretch(1)
                 self.preview_grid.addWidget(cell, r, 1)
             else:
-                val = Label(value, "previewValue", wrap=True)
-                val.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                self.preview_grid.addWidget(val, r, 1)
+                self.preview_grid.addWidget(WrapText(value, "previewValue"), r, 1)
 
     def set_thumbnail(self, pixmap):
         self._thumb_source = pixmap
@@ -947,49 +1480,122 @@ class ExplorerView(QWidget):
         self.thumbnail.setPixmap(pixmap.scaled(px(w), px(h), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     # -- rows ------------------------------------------------------------------
-    def set_rows(self, rows, keep_selection: bool = True):
-        # Items hold only the row's path (a str). The payload dicts stay on the
-        # Python side, so bytes such as the uuid are never turned into QVariants.
-        selected = {p["path"] for p in self.selected_payloads()} if keep_selection else set()
-        current = self.list.currentItem()
-        current_path = current.data(0, ROLE_PAYLOAD) if current else None
-        self.list.setUpdatesEnabled(False)
-        self.list.blockSignals(True)
+    def set_rows(self, rows, keep_selection: bool = True, select=None):
+        """rows from the controller, already sorted. A row with "group" set
+        starts a new group in Details ("Synced  3"); "deleted" rows are struck
+        through. Items hold only the row's path (a str). The payload dicts stay
+        on the Python side, so bytes such as the uuid are never turned into
+        QVariants."""
+        self._rows = list(rows)
+        if select is not None:
+            selected = set(select)
+        else:
+            selected = {p["path"] for p in self.selected_payloads()} if keep_selection else set()
+        view = self.view()
+        current = view.currentItem()
+        current_path = self._item_path(current)
+        self._payloads = {}
+        for row in self._rows:
+            self._payloads[row["payload"]["path"]] = row["payload"]
+        view.setUpdatesEnabled(False)
+        view.blockSignals(True)
         try:
-            self.list.clear()
-            self._payloads = {}
-            items = []
-            for row in rows:
-                path = row["payload"]["path"]
-                self._payloads[path] = row["payload"]
-                item = QTreeWidgetItem([row["name"], row["date"], row["size"], row["sync"]])
-                item.setIcon(0, icon(row["icon"]))
-                item.setData(0, ROLE_PAYLOAD, path)
-                item.setData(3, ROLE_DOT, row.get("dot"))
-                item.setToolTip(0, path)
-                items.append(item)
-            self.list.addTopLevelItems(items)
+            view.clear()
+            items = self._fill_table(view) if view is self.list else self._fill_grid(view)
             for item in items:
-                path = item.data(0, ROLE_PAYLOAD)
+                path = self._item_path(item)
                 if path in selected:
                     item.setSelected(True)
                 if path == current_path:
-                    self.list.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+                    if view is self.list:
+                        view.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+                    else:
+                        view.setCurrentItem(item, QItemSelectionModel.NoUpdate)
         finally:
-            self.list.blockSignals(False)
-            self.list.setUpdatesEnabled(True)
-        self.list.itemSelectionChanged.emit()
+            view.blockSignals(False)
+            view.setUpdatesEnabled(True)
+        self.selectionChanged.emit()
+
+    def _fill_table(self, table):
+        items, parent, top = [], None, []
+        counts = {}
+        for row in self._rows:
+            if row.get("group") is not None:
+                counts[row["group"]] = counts.get(row["group"], 0) + 1
+        grouped = bool(counts)
+        self.list.setIndentation(0)
+        for row in self._rows:
+            group = row.get("group")
+            if grouped and (parent is None or parent.text(0) != group):
+                parent = QTreeWidgetItem([group, "", "", ""])
+                parent.setData(0, ROLE_HEADER, str(counts[group]))
+                for col in range(1, 4):
+                    parent.setData(col, ROLE_HEADER, "")
+                parent.setFlags(Qt.ItemIsEnabled)
+                top.append(parent)
+            item = QTreeWidgetItem([row["name"], row["date"], row["size"], row["sync"]])
+            item.setIcon(0, icon(row["icon"]))
+            item.setData(0, ROLE_PAYLOAD, row["payload"]["path"])
+            item.setData(3, ROLE_DOT, row.get("dot"))
+            if row.get("deleted"):
+                for col in range(4):
+                    item.setData(col, ROLE_DELETED, True)
+            item.setToolTip(0, row.get("tip") or row["payload"]["path"])
+            if grouped:
+                parent.addChild(item)
+            else:
+                top.append(item)
+            items.append(item)
+        table.addTopLevelItems(top)
+        if grouped:
+            for header in top:
+                header.setFirstColumnSpanned(True)
+                header.setExpanded(True)
+        return items
+
+    def _fill_grid(self, grid):
+        items = []
+        muted = token("TEXT_MUTED")
+        for row in self._rows:
+            item = QListWidgetItem(icon(row["icon"]), row["name"])
+            item.setData(ROLE_PAYLOAD, row["payload"]["path"])
+            item.setToolTip(row.get("tip") or row["payload"]["path"])
+            if row.get("deleted"):
+                font = item.font()
+                font.setStrikeOut(True)
+                item.setFont(font)
+                item.setForeground(muted)
+            if grid.mode == "icons":
+                item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
+            grid.addItem(item)
+            items.append(item)
+        return items
+
+    @staticmethod
+    def _item_path(item):
+        if item is None:
+            return None
+        if isinstance(item, QListWidgetItem):
+            return item.data(ROLE_PAYLOAD)
+        return item.data(0, ROLE_PAYLOAD)
 
     def payload(self, item):
-        return self._payloads.get(item.data(0, ROLE_PAYLOAD)) if item is not None else None
+        return self._payloads.get(self._item_path(item)) if item is not None else None
+
+    def current_payload(self):
+        return self.payload(self.view().currentItem())
 
     def selected_payloads(self):
-        return [p for p in (self.payload(item) for item in self.list.selectedItems()) if p]
+        return [p for p in (self.payload(item) for item in self.view().selectedItems()) if p]
+
+    def clear_selection(self):
+        self.view().clearSelection()
 
     def set_breadcrumb(self, path: str):
         while self.crumbs.count():
             item = self.crumbs.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
         self.current_path = path
         parts = [p for p in path.strip("/").split("/") if p]
@@ -1019,13 +1625,16 @@ class ExplorerView(QWidget):
             self.activated.emit(payload)
 
     def _context_menu(self, pos):
-        item = self.list.itemAt(pos)
+        view = self.view()
+        item = view.itemAt(pos)
+        if item is not None and self.payload(item) is None:
+            item = None                                # a group header
         if item is not None and not item.isSelected():
-            self.list.clearSelection()
+            view.clearSelection()
             item.setSelected(True)
         if item is None:
-            self.list.clearSelection()
-        self.contextMenu.emit(self.list.viewport().mapToGlobal(pos), self.selected_payloads())
+            view.clearSelection()
+        self.contextMenu.emit(view.viewport().mapToGlobal(pos), self.selected_payloads())
 
     # -- drag and drop -------------------------------------------------------
     @staticmethod
@@ -1206,6 +1815,7 @@ class MeshView(QFrame):
         while self.peer_rows.count():
             item = self.peer_rows.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
         for peer in peers:
             row = PeerRow(peer)
@@ -1261,8 +1871,8 @@ class VaultPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        self.title_bar = TitleBar()
-        lay.addWidget(self.title_bar)
+        self.title_bar = TitleBar(self)
+        self.title_bar.hide()              # 0.1.3: the window's own title already says MonoLog Vault
 
         # tab strip: File (dark), Home, View, Mesh, Settings, countdown on the right
         strip = QFrame()
@@ -1274,20 +1884,20 @@ class VaultPage(QWidget):
         self.file_tab = QPushButton("File")
         self.file_tab.setObjectName("fileTab")
         self.file_tab.setCursor(Qt.PointingHandCursor)
+        self.file_tab.setToolTip("Vault properties, switch or lock the vault, help (Alt, F)")
         sl.addWidget(self.file_tab, 0, Qt.AlignBottom)
         sl.addSpacing(4)
+        self.strip_layout = sl
         self.tabs = {}
-        for name, width, enabled in (("Home", 70, True), ("View", 66, False), ("Mesh", 71, True),
-                                     ("Settings", 85, False)):
+        self._tab_group = QButtonGroup(self)
+        self._tab_group.setExclusive(True)
+        for name, width in (("Home", 70), ("View", 66), ("Mesh", 71), ("Settings", 85)):
             tab = QPushButton(name)
             tab.setObjectName("ribbonTab")
             tab.setCheckable(True)
-            tab.setAutoExclusive(True)
             tab.setFixedWidth(width)
-            tab.setEnabled(enabled)
             tab.setCursor(Qt.PointingHandCursor)
-            if not enabled:
-                tab.setToolTip("Not available yet")
+            self._tab_group.addButton(tab)
             sl.addWidget(tab, 0, Qt.AlignBottom)
             self.tabs[name] = tab
         sl.addStretch(1)
@@ -1310,16 +1920,20 @@ class VaultPage(QWidget):
         self.ribbons = PageStack()
         self.ribbons.setFixedHeight(92)
         self.home_ribbon = HomeRibbon()
+        self.view_ribbon = ViewRibbon()
         self.mesh_ribbon = MeshRibbon()
-        self.ribbons.addWidget(self.home_ribbon)
-        self.ribbons.addWidget(self.mesh_ribbon)
+        self.ribbon_for = {"Home": self.home_ribbon, "View": self.view_ribbon, "Mesh": self.mesh_ribbon}
+        for ribbon in self.ribbon_for.values():
+            self.ribbons.addWidget(ribbon)
         lay.addWidget(self.ribbons)
 
         self.bodies = PageStack()
         self.explorer = ExplorerView()
         self.mesh = MeshView()
-        self.bodies.addWidget(self.explorer)
-        self.bodies.addWidget(self.mesh)
+        self.file_page = FilePage()
+        self.settings_page = SettingsPage()
+        for body in (self.explorer, self.mesh, self.file_page, self.settings_page):
+            self.bodies.addWidget(body)
         lay.addWidget(self.bodies, 1)
 
         self.status = StatusBar()
@@ -1332,19 +1946,11 @@ class VaultPage(QWidget):
     # the file list keeps room for rows.
     SHORT_BELOW, LOW_BELOW = 600, 440
 
-    def _fit_width(self):
-        # View and Settings are placeholders ("Not available yet"): on a narrow
-        # window (design px, so it scales with zoom) they give their room up.
-        narrow = self.width() / factor() < 600
-        for name in ("View", "Settings"):
-            self.tabs[name].setVisible(not narrow)
-
     def _fit_height(self):
-        self._fit_width()
         h = self.height() / factor()
         mode = "low" if h < self.LOW_BELOW else "short" if h < self.SHORT_BELOW else "full"
         if mode != self.home_ribbon.height_mode:
-            for ribbon in (self.home_ribbon, self.mesh_ribbon):
+            for ribbon in self.ribbon_for.values():
                 ribbon.set_height_mode(mode)
             set_fixed(self.ribbons, height=Ribbon.HEIGHTS[mode])
         self.explorer.drop_hint.setVisible(mode != "low")
@@ -1356,6 +1962,20 @@ class VaultPage(QWidget):
 
     def apply_zoom(self, _factor=None):
         QTimer.singleShot(0, self._fit_height)
+
+    # -- Customize Ribbon ------------------------------------------------------
+    def apply_ribbon_layout(self, layout):
+        """Tabs (shown, and their order between File and Settings), and each
+        ribbon's groups and buttons."""
+        sl = self.strip_layout
+        for name in ("Home", "View", "Mesh"):
+            sl.removeWidget(self.tabs[name])
+        start = sl.indexOf(self.file_tab) + 2            # after File and its 4 px gap
+        for i, tab in enumerate(layout):
+            button = self.tabs[tab["id"]]
+            sl.insertWidget(start + i, button, 0, Qt.AlignBottom)
+            button.setVisible(tab["visible"])
+            self.ribbon_for[tab["id"]].apply_layout(tab)
 
 
 # ---------------------------------------------------------------------------
@@ -1381,6 +2001,7 @@ class MainWindow(QMainWindow):
     navigateRequested = Signal(str)
     activateRequested = Signal(object)
     searchChanged = Signal(str)
+    searchRequested = Signal(str)             # Enter or the magnifier: search now
     selectionChanged = Signal()
     refreshRequested = Signal()
     # Vault-wide
@@ -1388,6 +2009,8 @@ class MainWindow(QMainWindow):
     lockRequested = Signal()
     exitRequested = Signal()                 # quit MonoLog (File menu)
     closeVaultRequested = Signal()           # lock + back to the vault list
+    fileLockRequested = Signal()             # File page > Lock Vault (asks first)
+    fileExitRequested = Signal()             # File page > Exit (asks first)
     changePasswordRequested = Signal()
     defragmentRequested = Signal()
     restoreDeletedRequested = Signal()
@@ -1402,6 +2025,20 @@ class MainWindow(QMainWindow):
     zoomRequested = Signal(int)              # +1 bigger, -1 smaller, 0 normal size
     shortcutsRequested = Signal()            # F1, File > Keyboard Shortcuts
     aboutRequested = Signal()                # File > About, the Home page footer
+    # View tab, File page, Settings (0.1.3)
+    viewChanged = Signal(str, object)        # setting name, value (saved by the controller)
+    moveRequested = Signal(str)              # move the selection into this folder
+    restoreItemsRequested = Signal(object)   # soft-deleted payloads to restore
+    filePageOpened = Signal()
+    showVaultFileRequested = Signal()
+    showLedgerRequested = Signal()
+    manageTrustedRequested = Signal()
+    switchVaultRequested = Signal(str)
+    themeChosen = Signal(str, str)
+    defragSettingsChanged = Signal(bool, int, str)   # on, interval in hours, unit shown
+    rotateDekRequested = Signal()
+    renameVaultRequested = Signal()
+    ribbonLayoutApplied = Signal(list)
     # Mesh tab
     autoSyncToggled = Signal(bool)
     beaconToggled = Signal(bool)
@@ -1448,6 +2085,8 @@ class MainWindow(QMainWindow):
         self.stack_layout.setCurrentWidget(self.page_scroll)
         self.setCentralWidget(root)
 
+        self._tab = "Home"                   # the open tab, or "File" for the File page
+        self._back_to = "Home"               # where Esc goes from the File page
         self._wheel_zoom = 0                 # Ctrl + wheel, in 1/120 notches
         self._pinch_zoom = 0.0               # trackpad pinch (macOS), in scale steps
         self._wire()
@@ -1490,6 +2129,45 @@ class MainWindow(QMainWindow):
         hr.exit.clicked.connect(self.closeVaultRequested)
         hr.restore.clicked.connect(self.restoreDeletedRequested)
 
+        vr = v.view_ribbon
+        ex = v.explorer
+        vr.previewToggled.connect(lambda on: (ex.set_preview_open(on), self.viewChanged.emit("preview", on)))
+        ex.previewToggled.connect(lambda on: (vr.preview_pane.blockSignals(True), vr.preview_pane.setChecked(on),
+                                              vr.preview_pane.blockSignals(False), self.viewChanged.emit("preview", on)))
+        vr.navToggled.connect(lambda on: (ex.set_nav_visible(on), on and ex.refresh_nav(),
+                                          self.viewChanged.emit("nav", on)))
+        vr.checkboxesToggled.connect(lambda on: (ex.set_checkboxes(on), self.viewChanged.emit("checkboxes", on)))
+        vr.styleChosen.connect(lambda key: (ex.set_style(key), self.viewChanged.emit("style", key)))
+        vr.sortChanged.connect(lambda key, desc: (self.viewChanged.emit("sort", key),
+                                                  self.viewChanged.emit("desc", desc)))
+        vr.groupChanged.connect(lambda key: self.viewChanged.emit("group", key))
+        vr.showDeletedToggled.connect(lambda on: self.viewChanged.emit("deleted", on))
+        ex.moveRequested.connect(self.moveRequested)
+
+        fp = v.file_page
+        fp.showVaultFile.connect(self.showVaultFileRequested)
+        fp.showLedger.connect(self.showLedgerRequested)
+        fp.defragNow.connect(self.defragmentRequested)
+        fp.manageTrusted.connect(self.manageTrustedRequested)
+        fp.switchVault.connect(self.switchVaultRequested)
+        fp.lockVault.connect(self.fileLockRequested)       # these two ask first (No by default);
+        fp.exitApp.connect(self.fileExitRequested)          # the ribbon's Exit Vault does not
+        fp.shortcuts.connect(self.shortcutsRequested)
+        fp.about.connect(self.aboutRequested)
+        v.file_tab.clicked.connect(lambda: self._switch_tab("File"))
+
+        sp = v.settings_page
+        sp.themeChosen.connect(self.themeChosen)
+        sp.defragChanged.connect(self.defragSettingsChanged)
+        sp.rotateRequested.connect(self.rotateDekRequested)
+        sp.renameRequested.connect(self.renameVaultRequested)
+        sp.changePasswordRequested.connect(self.changePasswordRequested)
+        sp.ribbonApplied.connect(self.ribbonLayoutApplied)
+
+        back = QShortcut(QKeySequence(Qt.Key_Escape), v)
+        back.setContext(Qt.WidgetWithChildrenShortcut)
+        back.activated.connect(self._escape)
+
         mr = v.mesh_ribbon
         mr.auto_sync.toggled.connect(lambda paused: self.autoSyncToggled.emit(not paused))
         mr.beacon.toggled.connect(self.beaconToggled)
@@ -1497,32 +2175,19 @@ class MainWindow(QMainWindow):
         mr.trusted.clicked.connect(self.trustedDevicesRequested)
         mr.ledger.clicked.connect(self.ledgerRequested)
 
-        ex = v.explorer
         ex.navigate.connect(self.navigateRequested)
         ex.activated.connect(self.activateRequested)
         ex.dropped.connect(self.pathsDropped)
         ex.searchChanged.connect(self.searchChanged)
+        ex.searchRequested.connect(self.searchRequested)
         ex.contextMenu.connect(self._show_context_menu)
-        ex.list.itemSelectionChanged.connect(self.selectionChanged)
+        ex.selectionChanged.connect(self.selectionChanged)
 
         v.mesh.peerAction.connect(self.peerActionRequested)
         v.mesh.trustedAction.connect(self.trustedActionRequested)
 
         for name, tab in v.tabs.items():
-            tab.toggled.connect(lambda on, n=name: on and self._switch_tab(n))
-
-        menu = QMenu(v.file_tab)
-        menu.addAction("Lock and Close Vault", self.closeVaultRequested.emit)
-        menu.addSeparator()
-        menu.addAction("Change Vault Password…", self.changePasswordRequested.emit)
-        menu.addAction("Defragment Vault…", self.defragmentRequested.emit)
-        menu.addAction("Restore Deleted Files…", self.restoreDeletedRequested.emit)
-        menu.addSeparator()
-        menu.addAction("Keyboard Shortcuts…\tF1", self.shortcutsRequested.emit)
-        menu.addAction("About MonoLog Vault…", self.aboutRequested.emit)
-        menu.addSeparator()
-        menu.addAction("Exit MonoLog", self.exitRequested.emit)
-        v.file_tab.setMenu(menu)
+            tab.clicked.connect(lambda _=False, n=name: self._switch_tab(n))
 
         for seq, handler in ((QKeySequence.Delete, self.deleteRequested),
                              (QKeySequence(Qt.Key_F2), self.renameRequested),
@@ -1532,9 +2197,10 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(seq, ex)
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(handler)
-        enter = QShortcut(QKeySequence(Qt.Key_Return), ex.list)
-        enter.setContext(Qt.WidgetShortcut)
-        enter.activated.connect(self._activate_current)
+        for view in (ex.list, ex.grid):
+            enter = QShortcut(QKeySequence(Qt.Key_Return), view)
+            enter.setContext(Qt.WidgetShortcut)
+            enter.activated.connect(self._activate_current)
 
         # Cut, Copy and Paste. In the search box these keys keep their usual
         # text-editing meaning: a focused line edit claims them first.
@@ -1566,17 +2232,55 @@ class MainWindow(QMainWindow):
         help_key.activated.connect(self.shortcutsRequested)
 
     def _switch_tab(self, name: str):
+        """Home, View, Mesh, Settings, or File (the File page)."""
         v = self.vault
-        if name == "Home":
-            v.ribbons.setCurrentWidget(v.home_ribbon)
-            v.bodies.setCurrentWidget(v.explorer)
-        elif name == "Mesh":
-            v.ribbons.setCurrentWidget(v.mesh_ribbon)
-            v.bodies.setCurrentWidget(v.mesh)
+        if name == "File":
+            if self._tab != "File":
+                self._back_to = self._tab
+            v._tab_group.setExclusive(False)
+            for tab in v.tabs.values():
+                tab.setChecked(False)
+            v._tab_group.setExclusive(True)
+            v.file_tab.setProperty("active", True)
+        else:
+            v.tabs[name].setChecked(True)
+            v.file_tab.setProperty("active", False)
+        repolish(v.file_tab)
+        self._tab = name
+        if name in v.ribbon_for:
+            v.ribbons.show()
+            v.ribbons.setCurrentWidget(v.ribbon_for[name])
+            v.bodies.setCurrentWidget(v.mesh if name == "Mesh" else v.explorer)
+        else:
+            v.ribbons.hide()
+            v.bodies.setCurrentWidget(v.file_page if name == "File" else v.settings_page)
+            if name == "File":
+                v.file_page.show_page("props")
+                self.filePageOpened.emit()
         self.tabChanged.emit(name)
 
+    def _escape(self):
+        """Esc on the File page goes back to the tab that was open."""
+        if self._tab == "File":
+            back = self._back_to if self.vault.tabs[self._back_to].isVisible() or self._back_to == "Settings" \
+                else self.first_tab()
+            self._switch_tab(back)
+
+    def first_tab(self) -> str:
+        """The first ribbon tab still shown (Customize Ribbon can hide them all)."""
+        layout = self.vault.strip_layout
+        shown = [n for n in ("Home", "View", "Mesh") if self.vault.tabs[n].isVisibleTo(self.vault)]
+        shown.sort(key=lambda n: layout.indexOf(self.vault.tabs[n]))
+        return shown[0] if shown else "Settings"
+
     def current_tab(self) -> str:
-        return next((n for n, t in self.vault.tabs.items() if t.isChecked()), "Home")
+        return self._tab
+
+    def apply_ribbon_layout(self, layout):
+        self.vault.apply_ribbon_layout(layout)
+        self.vault.settings_page.set_ribbon(layout)
+        if self._tab in ("Home", "View", "Mesh") and not self.vault.tabs[self._tab].isVisibleTo(self.vault):
+            self._switch_tab(self.first_tab())
 
     def _go_up(self):
         if self.vault.explorer.search.hasFocus():
@@ -1586,12 +2290,22 @@ class MainWindow(QMainWindow):
             self.navigateRequested.emit(path.rstrip("/").rsplit("/", 1)[0] + "/")
 
     def _activate_current(self):
-        payload = self.vault.explorer.payload(self.vault.explorer.list.currentItem())
+        payload = self.vault.explorer.current_payload()
         if payload:
             self.activateRequested.emit(payload)
 
     def _show_context_menu(self, global_pos, payloads):
         menu = QMenu(self)
+        deleted = [p for p in payloads if p["kind"] == "deleted"]
+        payloads = [p for p in payloads if p["kind"] != "deleted"]
+        if deleted:
+            n = len(deleted)
+            menu.addAction("Restore" if n == 1 else f"Restore {n} deleted files",
+                           lambda: self.restoreItemsRequested.emit(deleted))
+            if not payloads:
+                menu.exec(global_pos)
+                return
+            menu.addSeparator()
         if payloads:
             single = len(payloads) == 1
             menu.addAction("Open", self.openRequested.emit).setEnabled(single)
@@ -1625,7 +2339,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def keytip_parent(level: str):
-        return "tabs" if level in ("Home", "Mesh") else None
+        return "tabs" if level in ("Home", "View", "Mesh", "File", "Settings") else None
 
     def keytip_targets(self, level: str):
         v, w = self.vault, self.welcome
@@ -1653,9 +2367,25 @@ class MainWindow(QMainWindow):
                     targets.append((str(n + 1), w.tiles[n], open_it, None, QRect(px(4), px(4), 0, px(20))))
             return targets
         if level == "tabs":
-            return [("F", v.file_tab, v.file_tab.showMenu, None),
+            return [("F", v.file_tab, v.file_tab.click, "File"),
                     ("H", v.tabs["Home"], v.tabs["Home"].click, "Home"),
-                    ("M", v.tabs["Mesh"], v.tabs["Mesh"].click, "Mesh")]
+                    ("V", v.tabs["View"], v.tabs["View"].click, "View"),
+                    ("M", v.tabs["Mesh"], v.tabs["Mesh"].click, "Mesh"),
+                    ("S", v.tabs["Settings"], v.tabs["Settings"].click, "Settings")]
+        if level == "View":
+            r = v.view_ribbon
+            return [(k, b, b.click, None) for k, b in (
+                ("P", r.preview_pane), ("N", r.nav_pane), ("C", r.checkboxes), ("T", r.details),
+                ("I", r.icons), ("L", r.list), ("D", r.show_deleted))] + [
+                ("O", r.sort.combo, r.sort.combo.showPopup, None),
+                ("G", r.group.combo, r.group.combo.showPopup, None)]
+        if level == "File":
+            n = v.file_page.nav.items
+            return [(k, n[key], n[key].click, None) for k, key in (
+                ("P", "props"), ("W", "switch"), ("L", "lock"), ("H", "help"), ("X", "exit"))]
+        if level == "Settings":
+            n = v.settings_page.nav.items
+            return [("G", n["general"], n["general"].click, None), ("R", n["ribbon"], n["ribbon"].click, None)]
         if level == "Home":
             r = v.home_ribbon
             return [(k, b, b.click, None) for k, b in (
@@ -1676,8 +2406,7 @@ class MainWindow(QMainWindow):
 
     def show_vault(self, name: str):
         self.vault.title_bar.set_vault(name, True)
-        self.vault.tabs["Home"].setChecked(True)
-        self._switch_tab("Home")
+        self._switch_tab("Home" if self.vault.tabs["Home"].isVisibleTo(self.vault) else self.first_tab())
         self.pages.setCurrentWidget(self.vault)
         self.setWindowTitle(APP_TITLE)
         for shortcut in self.home_shortcuts:

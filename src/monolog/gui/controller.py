@@ -29,6 +29,7 @@ Adapters (the only places the desktop app departs from a straight CLI call):
 import hashlib
 import hmac
 import json
+import math
 import os
 import struct
 import sys
@@ -40,7 +41,7 @@ from PySide6.QtCore import QEvent, QMimeData, QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog
 
-from monolog import cli, paths
+from monolog import VERSION_LABEL, cli, paths
 from monolog.crypto_core import AesGcm, MfaKdf, hashing
 from monolog.daemons import TaSkewer
 from monolog.daemons.syncledger import ledger_path_for, legacy_ledger_path
@@ -50,7 +51,8 @@ from monolog.system import LocalOpcodes
 from monolog.system.ghostfile import GhostFileIO
 from monolog.vaultmap import VaultDatabase
 
-from monolog.gui import dialogs, editing
+from monolog.gui import dialogs, editing, ribbon_layout
+from monolog.gui import theme as ui_theme
 from monolog.gui import zoom as ui_zoom
 from monolog.gui.workers import GuiTransferProgress, TaskRunner, UiCallbackBridge
 
@@ -186,6 +188,7 @@ SHORTCUTS = (
     ("F5", "Refresh"),
     ("Alt", "Show key tips; press a letter to use a tab or button, Esc to step back"),
     ("Alt, 1 to 9", "Vault list: open the first nine vaults"),
+    ("Esc", "File page: back to the tab you were on"),
     ("F1", "This list"),
 )
 
@@ -227,15 +230,24 @@ def load_library() -> dict:
 
 
 def load_settings() -> dict:
-    """Per-user app settings, in the app data folder (paths.settings_path())."""
-    settings = {"zoom": None}
+    """Per-user app settings, in the app data folder (paths.settings_path()).
+    Keys this version does not know are kept, so a newer release's settings
+    survive a run of this one."""
+    data = {}
     try:
         with open(paths.settings_path(), encoding="utf-8") as f:
             data = json.load(f)
-        if data.get("zoom") in ZOOM_LEVELS:
-            settings["zoom"] = data["zoom"]
-    except (OSError, ValueError, AttributeError):
-        pass
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    settings = dict(data)
+    settings["zoom"] = data.get("zoom") if data.get("zoom") in ZOOM_LEVELS else None
+    settings["theme"] = ui_theme.normalise(data.get("theme"))
+    settings["view"] = normalise_view(data.get("view"))
+    settings["ribbon"] = ribbon_layout.normalise(data.get("ribbon"))
+    if not isinstance(settings.get("defrag"), dict):
+        settings["defrag"] = {}
     return settings
 
 
@@ -537,6 +549,24 @@ def snapshot_files(manager, report=None):
                 })
     files.sort(key=lambda f: f["path"].lower())
     return files
+
+
+def search_files(manager, folder: str, text: str, report=None):
+    """The search box: files that are not deleted, under folder, whose path
+    below it contains text, found by the vault map's SQLite query. Same shape
+    as snapshot_files(). Read-only."""
+    with manager.io_lock:
+        states = manager.get_sync_states()
+        rows = manager.vaultdb.search_active(folder, text)
+    return [{"uuid": r["uuid"], "v_ts": r["v_ts"], "path": r["virtual_path"], "size": r["size_bytes"] or 0,
+             "state": states.get(r["uuid"], VaultDatabase.SYNC_FULL)} for r in rows]
+
+
+def snapshot_view(manager, with_deleted: bool, report=None):
+    """The file list, and the deleted files too while View > Show
+    Soft-Deleted is on. Read-only."""
+    files = snapshot_files(manager)
+    return files, (list_deleted(manager) if with_deleted else [])
 
 
 def plan_ingest(manager, paths, folder, report=None):
@@ -936,7 +966,9 @@ def cancel_clone(temp_manager, worker, report=None):
 # ---------------------------------------------------------------------------
 # Folder view (pure)
 # ---------------------------------------------------------------------------
-def folder_rows(snapshot, folder: str, query: str, extra_folders):
+def folder_rows(snapshot, folder: str, query: str, extra_folders, deleted=()):
+    """The rows of one folder (or of a search under it). deleted: list_deleted()
+    items, shown struck through (View > Show Soft-Deleted)."""
     q = query.strip().lower()
     subfolders, files = {}, []
 
@@ -967,6 +999,18 @@ def folder_rows(snapshot, folder: str, query: str, extra_folders):
         for extra in extra_folders:
             if extra.startswith(folder) and extra != folder:
                 bucket(extra[len(folder):].split("/", 1)[0])
+    gone = []
+    for d in deleted:
+        if not d["path"].startswith(folder):
+            continue
+        rest = d["path"][len(folder):]
+        if q:
+            if q in rest.lower():
+                gone.append((rest, d))
+        elif "/" in rest:
+            bucket(rest.split("/", 1)[0])          # a folder that now holds only deleted files
+        else:
+            gone.append((rest, d))
 
     rows = []
     for name in sorted(subfolders, key=str.lower):
@@ -999,7 +1043,320 @@ def folder_rows(snapshot, folder: str, query: str, extra_folders):
             "payload": {"kind": "file", "name": os.path.basename(rest), "path": f["path"], "uuid": f["uuid"],
                         "v_ts": f["v_ts"], "size": f["size"], "state": f["state"]},
         })
+    for rest, d in sorted(gone, key=lambda x: x[0].lower()):
+        ext = os.path.splitext(rest)[1].lower()
+        icon_name = "row_image.svg" if ext in IMAGE_EXTS else ("row_text.svg" if ext in TEXT_EXTS else "row_file.svg")
+        rows.append({
+            "name": rest, "date": fmt_time(d["deleted"] or d["v_ts"]), "size": human_size(d["size"]),
+            "sync": "Deleted", "dot": "dot_local.svg", "icon": icon_name, "deleted": True,
+            "tip": d["path"] + " (deleted)",
+            # Keyed apart from a live file that took the same path since.
+            "payload": {"kind": "deleted", "name": os.path.basename(rest), "path": f"{d['path']}#deleted:{d['uuid'].hex()}",
+                        "vault_path": d["path"], "uuid": d["uuid"], "v_ts": d["v_ts"], "size": d["size"],
+                        "deleted": d["deleted"]},
+        })
     return rows
+
+
+def all_folders(snapshot, extra_folders=(), deleted=()) -> set:
+    """Every folder path ('/', '/a/', '/a/b/') for the navigation pane."""
+    out = {"/"}
+    for path in [f["path"] for f in snapshot] + [d["path"] for d in deleted]:
+        parts = path.strip("/").split("/")[:-1]
+        acc = "/"
+        for part in parts:
+            acc += part + "/"
+            out.add(acc)
+    for extra in extra_folders:
+        acc = "/"
+        for part in extra.strip("/").split("/"):
+            if part:
+                acc += part + "/"
+                out.add(acc)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# View tab: sort and group (0.1.3)
+# ---------------------------------------------------------------------------
+VIEW_DEFAULTS = {"preview": True, "nav": False, "checkboxes": False, "style": "details", "sort": "name",
+                 "desc": False, "group": "none", "deleted": False}
+VIEW_CHOICES = {"style": ("details", "list", "icons"), "sort": ("name", "date", "size", "type", "sync"),
+                "group": ("none", "sync", "type", "date")}
+SYNC_RANK = {"Needs attention": 0, "Retrying": 0, "Sync off": 1, "Partly local": 2, "Local only": 3,
+             "Synced": 4, "Empty": 5, "Deleted": 6}
+DATE_GROUPS = ("Today", "Yesterday", "Earlier this week", "Earlier this month", "Earlier this year", "Older",
+               "No date")
+
+
+def normalise_view(value) -> dict:
+    view = dict(VIEW_DEFAULTS)
+    if isinstance(value, dict):
+        for key, default in VIEW_DEFAULTS.items():
+            v = value.get(key)
+            if isinstance(default, bool):
+                if isinstance(v, bool):
+                    view[key] = v
+            elif v in VIEW_CHOICES[key]:
+                view[key] = v
+    return view
+
+
+def _row_time(row) -> float:
+    p = row["payload"]
+    return p.get("latest") or p.get("deleted") or p.get("v_ts") or 0
+
+
+def _row_ext(row) -> str:
+    return "" if row["payload"]["kind"] == "folder" else os.path.splitext(row["name"])[1].lower()
+
+
+def date_group(ts, now=None) -> str:
+    if not ts:
+        return "No date"
+    now = time.time() if now is None else now
+    day = time.localtime(ts)
+    today = time.localtime(now)
+    if (day.tm_year, day.tm_yday) == (today.tm_year, today.tm_yday):
+        return "Today"
+    if 0 < now - ts < 2 * 86400 and time.localtime(now - 86400)[:3] == day[:3]:
+        return "Yesterday"
+    if 0 < now - ts < 7 * 86400 and time.strftime("%G%V", day) == time.strftime("%G%V", today):
+        return "Earlier this week"
+    if (day.tm_year, day.tm_mon) == (today.tm_year, today.tm_mon) and ts < now:
+        return "Earlier this month"
+    if day.tm_year == today.tm_year and ts < now:
+        return "Earlier this year"
+    return "Older"
+
+
+def type_group(row) -> str:
+    if row["payload"]["kind"] == "folder":
+        return "Folders"
+    ext = _row_ext(row)
+    return f"{ext[1:].upper()} files" if ext else "Files without extension"
+
+
+def arrange_rows(rows, sort: str = "name", desc: bool = False, group: str = "none", now=None) -> list:
+    """rows sorted (folders always before files, as in File Explorer), each
+    with "group" set to its group label (None when not grouping)."""
+    name = lambda r: r["name"].lower()                      # noqa: E731
+    keys = {
+        "name": name,
+        "date": lambda r: (_row_time(r), name(r)),
+        "size": lambda r: (r["payload"].get("size") or 0, name(r)),
+        "type": lambda r: (_row_ext(r), name(r)),
+        "sync": lambda r: (SYNC_RANK.get(r["sync"], 9), name(r)),
+    }
+    key = keys.get(sort, name)
+    folders = sorted((r for r in rows if r["payload"]["kind"] == "folder"), key=key, reverse=desc)
+    files = sorted((r for r in rows if r["payload"]["kind"] != "folder"), key=key, reverse=desc)
+    ordered = folders + files
+    if group == "sync":
+        label, rank = (lambda r: r["sync"]), (lambda g: (SYNC_RANK.get(g, 9), g))
+    elif group == "type":
+        label, rank = type_group, (lambda g: (g != "Folders", g == "Files without extension", g))
+    elif group == "date":
+        label, rank = (lambda r: date_group(_row_time(r), now)), DATE_GROUPS.index
+    else:
+        for r in ordered:
+            r["group"] = None
+        return ordered
+    for r in ordered:
+        r["group"] = label(r)
+    return sorted(ordered, key=lambda r: rank(r["group"]))          # stable: keeps the sort inside groups
+
+
+# ---------------------------------------------------------------------------
+# Automatic defragment (0.1.3). Per vault, in settings.json under "defrag",
+# keyed by a hash of the vault's path (as the sync ledger is), so it survives
+# a key rotation or a password change; renaming the vault moves it.
+# ---------------------------------------------------------------------------
+DEFRAG_DEFAULT_HOURS = 30 * 24            # every 30 days
+DEFRAG_MAX_HOURS = 180 * 24
+
+
+def defrag_key(path: str) -> str:
+    full = os.path.normcase(os.path.abspath(path))
+    return hashlib.sha3_256(full.encode("utf-8")).hexdigest()[:24]
+
+
+def defrag_entry(settings: dict, path: str, now: float):
+    """(entry, new). entry: enabled, hours (the interval, 1 hour to 180 days),
+    unit ("hours" / "days", how Settings shows it) and last (when the count
+    started). A vault seen for the first time starts its counter now, so
+    updating never sets off a defragment on the first open."""
+    table = settings.get("defrag")
+    if not isinstance(table, dict):
+        table = settings["defrag"] = {}
+    raw = table.get(defrag_key(path))
+    new = not isinstance(raw, dict)
+    raw = raw if isinstance(raw, dict) else {}
+    hours, days, last = raw.get("hours"), raw.get("days"), raw.get("last")
+    if isinstance(hours, int) and not isinstance(hours, bool) and 1 <= hours <= DEFRAG_MAX_HOURS:
+        pass
+    elif isinstance(days, int) and not isinstance(days, bool) and 1 <= days <= 180:   # early 0.1.3 builds
+        hours = days * 24
+    else:
+        hours = DEFRAG_DEFAULT_HOURS
+    unit = raw.get("unit")
+    if unit not in ("hours", "days") or (unit == "hours" and hours > 24):
+        unit = "hours" if hours < 24 else "days"
+    entry = {"enabled": raw.get("enabled") is not False, "hours": hours, "unit": unit,
+             "last": float(last) if isinstance(last, (int, float)) and 0 < last <= now + 86400 else now}
+    table[defrag_key(path)] = entry
+    return entry, new
+
+
+def defrag_due(entry: dict, now: float) -> bool:
+    return entry["enabled"] and now - entry["last"] >= entry["hours"] * 3600
+
+
+def defrag_seconds_left(entry: dict, now: float) -> float:
+    return max(0.0, entry["last"] + entry["hours"] * 3600 - now)
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+def defrag_interval(entry: dict) -> str:
+    """'30 days', '6 hours'."""
+    hours = entry["hours"]
+    return _count(hours, "hour") if entry.get("unit") == "hours" or hours % 24 else _count(hours // 24, "day")
+
+
+def defrag_text(entry: dict, now: float) -> str:
+    if not entry["enabled"]:
+        return "Off (Settings > General)"
+    left = defrag_seconds_left(entry, now)
+    if left <= 0:
+        return "Due now"
+    if left > 86400:
+        return "In " + _count(math.ceil(left / 86400), "day")
+    return "In " + _count(max(1, math.ceil(left / 3600)), "hour")
+
+
+def move_defrag_entry(settings: dict, old_path: str, new_path: str):
+    table = settings.get("defrag")
+    if isinstance(table, dict) and defrag_key(old_path) in table:
+        table[defrag_key(new_path)] = table.pop(defrag_key(old_path))
+
+
+# ---------------------------------------------------------------------------
+# Rename a vault (Settings > Change vault name). Only while it is locked.
+# ---------------------------------------------------------------------------
+def valid_vault_name(name: str) -> str:
+    """'' if name is a usable file name for a vault, else why not."""
+    stem = name[:-5] if name.lower().endswith(".scaf") else name
+    if not stem.strip():
+        return "Enter a name."
+    if stem != stem.strip() or stem.endswith("."):
+        return "A name cannot start or end with a space, or end with a dot."
+    if any(c in stem for c in '<>:"/\\|?*') or any(ord(c) < 32 for c in stem):
+        return 'A name cannot contain < > : " / \\ | ? * or control characters.'
+    if stem.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | \
+            {f"LPT{i}" for i in range(1, 10)}:
+        return "That name is reserved by Windows."
+    if len(stem) > 120:
+        return "That name is too long."
+    return ""
+
+
+def rename_vault_files(old_path: str, new_name: str, report=None) -> str:
+    """Renames a LOCKED vault: the .scaf, its crash-recovery backups (if any)
+    and this device's sync ledger, which is keyed by the vault's path. Returns
+    the new path. Nothing inside the vault changes."""
+    new_name = new_name if new_name.lower().endswith(".scaf") else new_name + ".scaf"
+    new_path = os.path.join(os.path.dirname(os.path.abspath(old_path)), new_name)
+    if same_path(old_path, new_path):
+        return old_path
+    if os.path.exists(new_path) and not same_path(os.path.realpath(old_path), os.path.realpath(new_path)):
+        raise FileExistsError(f"{new_name} already exists in that folder.")
+    if os.path.exists(old_path + ".lock"):
+        raise PermissionError("The vault is still open (its lock file is there). Close every MonoLog "
+                              "window that has it open, then try again.")
+    os.rename(old_path, new_path)
+    moved = []
+    for suffix in [s for s in BACKUP_SIZES] + [s + ".restored" for s in BACKUP_SIZES]:
+        if os.path.exists(old_path + suffix):
+            os.replace(old_path + suffix, new_path + suffix)
+            moved.append(suffix)
+    for old_ledger, new_ledger in ((ledger_path_for(old_path), ledger_path_for(new_path)),
+                                   (legacy_ledger_path(old_path), legacy_ledger_path(new_path))):
+        if os.path.exists(old_ledger) and not os.path.exists(new_ledger):
+            os.replace(old_ledger, new_ledger)
+    return new_path
+
+
+# ---------------------------------------------------------------------------
+# Rotate DEK (Settings > Security). The skewer runs ROTATE_DEK as the CLI does.
+# ---------------------------------------------------------------------------
+def run_rotate_dek(manager, master: str, weak: str, report=None):
+    """ROTATE_DEK through the skewer (CLI option 8). The password is checked
+    first (read-only), because the backend locks the vault even when the
+    rotation fails. Sync is stopped and every queued vault task finishes
+    before the vault is rewritten. Afterwards the vault is LOCKED (the backend
+    locks it), so this stops the services without a second lock_vault().
+    Returns True if the key changed (read back from the header)."""
+    kek = MfaKdf(existing_salt=bytes(manager.salt)).derive(master, weak)
+    if not hmac.compare_digest(bytes(kek), bytes(manager.kek_hash)):
+        raise PermissionError("The master password or PIN is wrong.")
+    old_salt = bytes(manager.salt)
+    daemon = getattr(manager, "sync_daemon", None)
+    if daemon:
+        daemon.stop()
+    worker = getattr(manager, "worker", None)
+    if worker:
+        try:
+            if worker.pairing_mode:
+                worker.disable_pairing_mode()
+        except Exception:
+            pass
+        if worker.sync_lock.acquire(timeout=60):        # a sync session holds this
+            worker.sync_lock.release()
+    manager.skewer.task_queue.join()
+    manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=master, weak_pass=weak)
+    manager.skewer.task_queue.join()
+    try:
+        new_salt = manager.vaultio.read_header()[4]
+    except Exception:
+        new_salt = old_salt
+    cli.stop_vault_services(manager)
+    return bytes(new_salt) != old_salt
+
+
+def stop_after_rotate(manager, report=None):
+    """The vault was locked by the backend: stop what is left, write nothing."""
+    cli.stop_vault_services(manager)
+
+
+def show_in_folder(path: str) -> bool:
+    """Open the folder holding path with path selected (Windows: the shell's
+    own SHOpenFolderAndSelectItems through ctypes, no subprocess). Elsewhere
+    the folder opens. False if nothing could be shown."""
+    if not os.path.exists(path):
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            shell32 = ctypes.windll.shell32
+            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+            shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+            shell32.SHOpenFolderAndSelectItems.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p,
+                                                           wintypes.DWORD]
+            shell32.ILFree.argtypes = [ctypes.c_void_p]
+            pidl = shell32.ILCreateFromPathW(os.path.abspath(path))
+            if pidl:
+                try:
+                    if shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0:
+                        return True
+                finally:
+                    shell32.ILFree(pidl)
+        except Exception:
+            pass
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(path))))
 
 
 # ---------------------------------------------------------------------------
@@ -1021,6 +1378,13 @@ class VaultController(QObject):
         self._writes = 0                 # vault tasks in flight (lock waits for these)
         self._snapshot_busy = False
         self._preview_key = None
+        self._previewed = None              # the item the preview pane shows (renaming it)
+        self._hits = None                   # search results (search_files), None until the search is back
+        self._search_seq = 0
+        self._search_timer = QTimer(self.w)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self._run_search)
         self._job = None                 # ingest / export shown on the ingest card
         self._card_key = None
         self._card_dismissed = None
@@ -1042,6 +1406,16 @@ class VaultController(QObject):
             if legacy_zoom:
                 self._save_settings()             # carried over from 0.1.1's vault list file
         self._unlock_dialog = None
+        self.deleted = []                    # list_deleted() while View > Show Soft-Deleted is on
+        self._after_lock = None              # run once the vault is locked (Switch Vault, rename, rotate)
+        self._rotating = False               # Rotate DEK running: no auto-lock, no refreshes
+        self._defrag = None                  # this vault's automatic-defragment entry (settings["defrag"])
+        self._defrag_postponed = False       # Later was chosen: wait for the next open
+        self._defrag_running = False         # an automatic defragment is being checked or run
+        self._defrag_timer = QTimer(self.w)
+        self._defrag_timer.setInterval(60_000)
+        self._defrag_timer.timeout.connect(self._defrag_tick)
+        self._defrag_timer.start()
         self._edit_busy = False              # a Cut / Copy paste is running
         self._clip = None                    # Cut / Copy: {"token", "mode", "vault", "entries", "folders"}
 
@@ -1073,6 +1447,10 @@ class VaultController(QObject):
         self._connect_window()
         window.shutdown_handler = self.shutdown_and_close
         ui_zoom.set_factor(self._settings["zoom"])
+        ui_theme.apply(self._settings["theme"]["mode"], self._settings["theme"]["colour"])
+        window.vault.settings_page.set_theme(self._settings["theme"])
+        window.apply_ribbon_layout(self._settings["ribbon"])
+        self._apply_view_settings()
         self.reload_vault_list()
 
     # -- wiring ----------------------------------------------------------------
@@ -1088,19 +1466,23 @@ class VaultController(QObject):
         w.openRequested.connect(self.open_selected)
         w.exportRequested.connect(self.export_selected)
         w.deleteRequested.connect(self.delete_selected)
-        w.renameRequested.connect(self.rename_selected)
+        w.renameRequested.connect(lambda: self.rename_selected())
+        w.vault.explorer.previewRenamed.connect(self.rename_from_preview)
         w.propertiesRequested.connect(self.show_properties)
         w.syncPolicyRequested.connect(self.set_sync_policy)
         w.pathsDropped.connect(self.ingest_paths)
         w.navigateRequested.connect(self.navigate)
         w.activateRequested.connect(self.activate)
         w.searchChanged.connect(self._search)
+        w.searchRequested.connect(self._search_now)
         w.selectionChanged.connect(self._selection_changed)
         w.refreshRequested.connect(self.refresh_files)
         w.tabChanged.connect(self._tab_changed)
         w.lockRequested.connect(lambda: self.lock())
         w.closeVaultRequested.connect(lambda: self.lock())     # Exit Vault: back to Home, app stays
         w.exitRequested.connect(w.close)
+        w.fileLockRequested.connect(self.confirm_lock)
+        w.fileExitRequested.connect(self.confirm_exit)
         w.changePasswordRequested.connect(self.change_password)
         w.defragmentRequested.connect(self.defragment)
         w.restoreDeletedRequested.connect(self.restore_deleted)
@@ -1122,6 +1504,19 @@ class VaultController(QObject):
         w.zoomRequested.connect(self.zoom)
         w.shortcutsRequested.connect(self.show_shortcuts)
         w.aboutRequested.connect(lambda: dialogs.AboutDialog(self.w).exec())
+        w.viewChanged.connect(self._view_changed)
+        w.moveRequested.connect(self.move_selection_to)
+        w.restoreItemsRequested.connect(self.restore_items)
+        w.filePageOpened.connect(self.refresh_file_page)
+        w.showVaultFileRequested.connect(lambda: self._show_in_folder(self.vault_path))
+        w.showLedgerRequested.connect(lambda: self._show_in_folder(ledger_path_for(self.vault_path)))
+        w.manageTrustedRequested.connect(self.manage_trusted)
+        w.switchVaultRequested.connect(self.switch_vault)
+        w.themeChosen.connect(self.set_theme)
+        w.defragSettingsChanged.connect(self.set_defrag_settings)
+        w.rotateDekRequested.connect(self.rotate_dek)
+        w.renameVaultRequested.connect(self.rename_vault)
+        w.ribbonLayoutApplied.connect(self.apply_ribbon_layout)
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel):
@@ -1166,6 +1561,27 @@ class VaultController(QObject):
                                    danger=danger)
         dlg.exec()
         return dlg.choice == "ok"
+
+    def ask_yes_no(self, title, message) -> bool:
+        """Yes / No, with No as the default button (Enter and Esc both say No)."""
+        dlg = dialogs.ChoiceDialog(self.w, title, message, [(None, "No", "secondary"), ("yes", "Yes", "primary")],
+                                   default=None)
+        dlg.exec()
+        return dlg.choice == "yes"
+
+    def confirm_lock(self):
+        """File page > Lock Vault."""
+        if self.manager is not None and self.ask_yes_no(
+                "Lock vault", f"Lock {self._vault_label()}? Its password is needed to open it again."):
+            self.lock()
+
+    def confirm_exit(self):
+        """File page > Exit."""
+        if self.ask_yes_no("Exit MonoLog", "Close the vault and exit MonoLog?"):
+            self.w.close()
+
+    def _vault_label(self) -> str:
+        return os.path.splitext(os.path.basename(self.vault_path))[0] if self.vault_path else "this vault"
 
     def _live(self, manager) -> bool:
         """True while `manager` is still the open vault (not locked meanwhile)."""
@@ -1318,12 +1734,15 @@ class VaultController(QObject):
         self.network_warning = warning
         self.folder = "/"
         self.query = ""
+        self._hits = None
+        self._search_seq += 1
         self.snapshot = []
         self.extra_folders = set()
         self._peers = []
         self._peer_busy = {}
         self._job = None
         self._edit_busy = False
+        self.deleted = []
         self._touch()
         ex = self.w.vault.explorer
         ex.search.blockSignals(True)
@@ -1340,6 +1759,7 @@ class VaultController(QObject):
         self._tick()
         if warning:
             self.inform("Offline", warning)
+        self._start_defrag_counter()
 
     # -- clone -----------------------------------------------------------------
     def clone_vault(self):
@@ -1434,7 +1854,7 @@ class VaultController(QObject):
     # Lock / exit
     # =======================================================================
     def lock(self, reason: str = ""):
-        if self.manager is None or self._shutting_down:
+        if self.manager is None or self._shutting_down or self._rotating:
             return
         self._shutdown(reason=reason, close_app=False)
 
@@ -1455,7 +1875,9 @@ class VaultController(QObject):
             if dlg.isVisible() and dlg.closable and not isinstance(dlg, dialogs.EditSessionDialog):
                 dlg.reject()
 
-    def _shutdown(self, reason="", close_app=False):
+    def _shutdown(self, reason="", close_app=False, locked=False):
+        """locked: the backend has already locked the vault (Rotate DEK), so
+        only what is left is stopped; lock_vault() is not called again."""
         self._shutting_down = True
         for timer in (self.clock, self.refresher, self.pairing_timer):
             timer.stop()
@@ -1478,7 +1900,7 @@ class VaultController(QObject):
             # which shreds the ghost either way) while the skewer still runs.
             for session in sessions:
                 try:
-                    if manager is not None:
+                    if manager is not None and not locked:
                         save_ghost(manager, session)
                     else:
                         discard_ghost(session)
@@ -1487,7 +1909,10 @@ class VaultController(QObject):
             if clone is not None:
                 cancel_clone(clone["manager"], clone["worker"])
             if manager is not None:
-                shutdown_vault(manager)
+                if locked:
+                    stop_after_rotate(manager)
+                else:
+                    shutdown_vault(manager)
 
         def finish(*_):
             self._shutting_down = False
@@ -1497,11 +1922,15 @@ class VaultController(QObject):
                 self.w.close()
                 return
             self._job = None
+            self._defrag = None
             self.w.vault.title_bar.set_vault("", False)
             self.w.show_welcome()
             self.reload_vault_list()
+            after, self._after_lock = self._after_lock, None
             if reason:
                 self.inform("Vault locked", reason)
+            if after is not None:
+                QTimer.singleShot(0, after)
 
         def failed(msg, tb):
             print(tb, file=sys.stderr)
@@ -1521,15 +1950,20 @@ class VaultController(QObject):
         """On lock, drop everything the hidden vault page still shows: the
         decoded preview image, file names, sizes, uuids and peer data."""
         self.snapshot = []
+        self.deleted = []
         self.extra_folders = set()
         self._preview_key = None
+        self._previewed = None
         self._peers = []
         self._peer_busy = {}
         self._drop_clip()
         ex = self.w.vault.explorer
         ex.set_preview(None)
         ex.set_rows([], keep_selection=False)
+        ex.set_folders([], "/")
         ex.set_breadcrumb("/")
+        self.w.vault.file_page.set_info({})
+        self.w.vault.file_page.set_vaults([])
         self.w.vault.mesh.set_peers([], note="")
         self.w.vault.mesh.set_trusted([])
 
@@ -1651,9 +2085,12 @@ class VaultController(QObject):
     def _periodic_refresh(self):
         if self.manager is None or not self.w.vault_visible():
             return
-        if self.w.current_tab() == "Home":
+        if self._rotating:
+            return
+        tab = self.w.current_tab()
+        if tab in ("Home", "View"):
             self.refresh_files()
-        else:
+        elif tab == "Mesh":
             self.refresh_trusted()
         self._update_status()
 
@@ -1665,48 +2102,101 @@ class VaultController(QObject):
         if manager is None or self._snapshot_busy:
             return
         self._snapshot_busy = True
+        with_deleted = self._settings["view"]["deleted"]
 
-        def done(files):
+        def done(result):
+            files, deleted = result
             self._snapshot_busy = False
-            if self._live(manager) and files != self.snapshot:
+            if self._live(manager) and (files != self.snapshot or deleted != self.deleted):
                 self.snapshot = files
-                self._render_files()
+                self.deleted = deleted
+                if self.query.strip():
+                    self._run_search()               # the vault changed: search it again
+                else:
+                    self._render_files()
 
         def failed(msg, tb):
             self._snapshot_busy = False
             print(tb, file=sys.stderr)
 
-        self.vault_task(snapshot_files, manager, on_done=done, on_error=failed)
+        self.vault_task(snapshot_view, manager, with_deleted, on_done=done, on_error=failed)
 
     def _render_files(self):
-        rows = folder_rows(self.snapshot, self.folder, self.query, self.extra_folders)
+        view = self._settings["view"]
+        deleted = self.deleted if view["deleted"] else ()
+        if self.query.strip():
+            if self._hits is None:
+                return                                 # the search is still running: keep what is shown
+            # Search results come from the vault map (SQLite); deleted files are left out.
+            rows = folder_rows(self._hits, self.folder, self.query, (), ())
+        else:
+            rows = folder_rows(self.snapshot, self.folder, self.query, self.extra_folders, deleted)
+        rows = arrange_rows(rows, view["sort"], view["desc"], view["group"])
         ex = self.w.vault.explorer
         ex.set_breadcrumb(self.folder)
         ex.set_rows(rows)
+        ex.set_folders(all_folders(self.snapshot, self.extra_folders, deleted), self.folder)
         self._update_status()
 
     def navigate(self, folder: str):
         self.folder = folder if folder.endswith("/") else folder + "/"
         self.query = ""
+        self._hits = None
+        self._search_timer.stop()
         ex = self.w.vault.explorer
         ex.search.blockSignals(True)
         ex.search.clear()
         ex.search.blockSignals(False)
-        ex.list.clearSelection()
+        ex.clear_selection()
         self._render_files()
 
     def activate(self, payload: dict):
+        if payload["kind"] == "deleted":
+            return self.notify("That file is deleted. Right-click it and choose Restore to bring it back.")
         if payload["kind"] == "folder":
             self.navigate(payload["path"])
         else:
             self._open_file(payload)
 
     def _search(self, text: str):
+        """Typing in the search box: searches after a short pause."""
         self.query = text
-        self._render_files()
+        if not text.strip():
+            self._search_timer.stop()
+            self._search_seq += 1                    # drop a search still on its way
+            self._hits = None
+            self._render_files()
+            return
+        self._search_timer.start()
+
+    def _search_now(self, text: str):
+        """Enter or the magnifier."""
+        self.query = text
+        self._search_timer.stop()
+        if text.strip():
+            self._run_search()
+        else:
+            self._search("")
+
+    def _run_search(self):
+        manager = self.manager
+        text, folder = self.query, self.folder
+        if manager is None or not text.strip():
+            return
+        self._search_seq += 1
+        seq = self._search_seq
+
+        def done(hits):
+            if seq == self._search_seq and self._live(manager) and text == self.query:
+                self._hits = hits
+                self._render_files()
+
+        self.vault_task(search_files, manager, folder, text, on_done=done)
 
     def _selection(self):
-        return self.w.vault.explorer.selected_payloads()
+        """The selected live files and folders (soft-deleted rows are left out:
+        only Restore works on those)."""
+        return [p for p in self.w.vault.explorer.selected_payloads() if p["kind"] != "deleted"]
 
     def _selection_changed(self):
         self._update_status()
@@ -1716,13 +2206,18 @@ class VaultController(QObject):
         if self.manager is None:
             return
         v = self.w.vault
-        if self.w.current_tab() == "Mesh":
+        tab = self.w.current_tab()
+        if tab == "Mesh":
             n = len(self._peers)
             left = [f"{n} peer{'s' if n != 1 else ''} in range" if self._peers else "No scan yet"]
+        elif tab in ("File", "Settings"):
+            left = [os.path.basename(self.vault_path)]
         else:
-            rows = v.explorer.list.topLevelItemCount()
+            rows = v.explorer.row_count()
             left = [f"{rows} item{'s' if rows != 1 else ''}"]
-            sel = self._selection()
+            if self.query.strip() and self._hits is not None:
+                left = [f"{rows} match{'es' if rows != 1 else ''} for \u201c{self.query.strip()}\u201d"]
+            sel = self.w.vault.explorer.selected_payloads()
             if sel:
                 left.append(f"{len(sel)} selected, {human_size(sum(p.get('size', 0) for p in sel))}")
             text, until = self._notice
@@ -1731,11 +2226,18 @@ class VaultController(QObject):
         worker = getattr(self.manager, "worker", None)
         trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
         right = ["!Offline: the network did not start"] if self.network_warning else []
+        if self._defrag is not None and self._defrag["enabled"]:
+            when = defrag_text(self._defrag, time.time())
+            right.append("Defrag due" if when == "Due now" else "Next defrag " + when[0].lower() + when[1:])
         right += [f"Auto-Sync: {'Running' if self._auto_sync_on() else 'Paused'}",
                   f"Pairing Mode: {'On' if worker and worker.pairing_mode else 'Off'}",
                   f"{trusted} trusted device{'s' if trusted != 1 else ''}"]
         v.status.set_left(left)
-        v.status.set_right(right)
+        # When the bar is short of room: the defrag countdown goes first, then
+        # the trusted count, then Pairing Mode. Warnings and Auto-Sync stay.
+        drop = [i for i, t in enumerate(right) if t.startswith(("Next defrag", "Defrag due"))]
+        drop += [len(right) - 1, len(right) - 2]
+        v.status.set_right(right, drop)
 
     def notify(self, text: str, seconds: float = 8.0):
         """A short result message that survives the file-list refresh that
@@ -1746,14 +2248,23 @@ class VaultController(QObject):
 
     def _update_preview(self):
         ex = self.w.vault.explorer
-        sel = self._selection()
+        sel = ex.selected_payloads()
         self._preview_key = None
+        self._previewed = sel[0] if len(sel) == 1 else None
         if len(sel) != 1:
             ex.set_preview(None)
             return
         p = sel[0]
-        if p["kind"] == "folder":
+        if p["kind"] == "deleted":
             ex.set_preview({"name": p["name"], "rows": [
+                ("Size", human_size(p["size"]), None),
+                ("Deleted", fmt_time(p["deleted"]) or "-", None),
+                ("Path", p["vault_path"], None),
+                ("Restore", "Right-click > Restore", None),
+            ]})
+            return
+        if p["kind"] == "folder":
+            ex.set_preview({"name": p["name"], "renamable": True, "rows": [
                 ("Files", str(p["files"]), None),
                 ("Size", human_size(p["size"]), None),
                 ("Modified", fmt_time(p["latest"]) or "-", None),
@@ -1761,7 +2272,8 @@ class VaultController(QObject):
             ]})
             return
         label, dot = SYNC_VIEW.get(p["state"], ("Unknown", "dot_pending.svg"))
-        ex.set_preview({"name": p["name"], "rows": [
+        ex.set_preview({"name": p["name"], "renamable": True,
+                        "extension": VaultDatabase.file_extension(p["name"]), "rows": [
             ("Size", human_size(p["size"]), None),
             ("Modified", fmt_time(p["v_ts"]), None),
             ("Sync", label, dot),
@@ -1792,7 +2304,10 @@ class VaultController(QObject):
         if name == "Mesh":
             self._sync_mesh_controls()
             self.refresh_trusted()
-        else:
+        elif name == "Settings":
+            self.w.vault.settings_page.set_theme(self._settings["theme"])
+            self._sync_defrag_ui()
+        elif name in ("Home", "View"):
             self.refresh_files()
         self._update_status()
 
@@ -2026,24 +2541,45 @@ class VaultController(QObject):
 
         self.vault_task(run_delete, manager, entries, on_done=done)
 
-    def rename_selected(self):
+    def rename_from_preview(self, value: str):
+        """The name typed into the preview pane's title (double-click it). It
+        renames the file the preview showed, even if a click elsewhere (which
+        ends the editing) is already changing the selection."""
+        item = self._previewed
+        if item is not None and item["kind"] in ("file", "folder"):
+            self.rename_selected(value, item)
+
+    def rename_selected(self, typed=None, item=None):
+        """Rename (F2, the ribbon, the context menu) asks for the new name;
+        typed is a name already entered in the preview pane."""
         manager = self.manager
-        sel = self._selection()
+        sel = [item] if item is not None else self._selection()
         if manager is None:
             return
         if len(sel) != 1:
             return self.notify("Select one file or folder to rename")
         p = sel[0]
+
+        def ask(*args, **kwargs):
+            if typed is not None:
+                return typed
+            dlg = dialogs.TextInputDialog(self.w, *args, **kwargs)
+            return dlg.value() if dlg.exec() else None
+
         parent = p["path"].rstrip("/").rsplit("/", 1)[0] + "/"
         limit = VaultDatabase.MAX_PATH_BYTES
         if p["kind"] == "file":
-            dlg = dialogs.TextInputDialog(self.w, "Rename", "A name containing '/' moves the file; start it "
-                                          "with '/' for a path from the vault root.", "New name", p["name"],
-                                          ok_text="Rename", select_stem=True)
-            if not dlg.exec() or not self._live(manager):
+            ext = VaultDatabase.file_extension(p["name"])
+            value = ask("Rename", "Only the name changes: the extension stays. A name containing '/' moves "
+                        "the file; start it with '/' for a path from the vault root.", "New name", p["name"],
+                        ok_text="Rename", extension=ext)
+            if value is None or not self._live(manager):
                 return
-            value = dlg.value().replace("\\", "/")
+            value = value.replace("\\", "/")
             new_path = value if value.startswith("/") else parent + value
+            if not VaultDatabase.keeps_extension(p["path"], new_path):
+                return self.inform("Rename", f"Renaming cannot change a file's extension ({ext or 'none'}).",
+                                   danger=True)
             if not cli.fits_path_limit(new_path):
                 return self.inform("Rename", f"That path is longer than {limit} bytes.", danger=True)
             new_path = VaultDatabase._normalize_paths(new_path)[0]
@@ -2052,15 +2588,15 @@ class VaultController(QObject):
             self.vault_task(run_rename_file, manager, p["uuid"], p["v_ts"], new_path,
                             on_done=lambda final: self._live(manager) and (
                                 self.refresh_files(),
-                                self.notify(f"Renamed to {final}" if final else "Rename failed (see the console)")))
+                                self.notify(f"Renamed to {final}" if final and final != p["path"]
+                                            else "Rename failed (see the console)")))
             return
 
-        dlg = dialogs.TextInputDialog(self.w, "Rename folder", "Every file in the folder is renamed. Start "
-                                      "with '/' to move the folder elsewhere in the vault.", "New name",
-                                      p["name"], ok_text="Rename")
-        if not dlg.exec() or not self._live(manager):
+        raw = ask("Rename folder", "Every file in the folder is renamed. Start with '/' to move the folder "
+                  "elsewhere in the vault.", "New name", p["name"], ok_text="Rename")
+        if raw is None or not self._live(manager):
             return
-        raw = dlg.value().replace("\\", "/")
+        raw = raw.replace("\\", "/")
         value = raw.strip("/")
         new_dir = ("/" + value + "/") if raw.startswith("/") else (parent + value + "/")
         old_dir = p["path"]
@@ -2202,6 +2738,13 @@ class VaultController(QObject):
         except OSError as exc:                   # a read-only profile: zoom just isn't remembered
             print(f"[gui] could not save settings: {exc}", file=sys.stderr)
 
+    def set_theme(self, mode: str, colour: str):
+        """Appearance in Settings: applies at once, to Home and every vault."""
+        self._settings["theme"] = ui_theme.normalise({"mode": mode, "colour": colour})
+        ui_theme.apply(self._settings["theme"]["mode"], self._settings["theme"]["colour"])
+        self.w.vault.settings_page.set_theme(self._settings["theme"])
+        self._save_settings()
+
     def show_shortcuts(self):
         width = max(len(k) for k, _ in SHORTCUTS)
         text = "\n".join(f"{k.ljust(width)}    {v}" for k, v in SHORTCUTS)
@@ -2229,6 +2772,7 @@ class VaultController(QObject):
         dlg.open()
 
     def defragment(self):
+        """File page > Defrag now (and the CLI's option 7)."""
         manager = self.manager
         if manager is None:
             return
@@ -2243,20 +2787,111 @@ class VaultController(QObject):
                                 "files and old versions. " + gone + " Large vaults take a while; keep MonoLog "
                                 "open until it finishes.", "Defragment", danger=bool(deleted)):
                 return
-            self.notify("Defragmenting…", 600)
-            self.vault_task(run_defragment, manager, on_done=done,
-                            on_error=lambda msg, tb: (print(tb, file=sys.stderr), self.notify(""),
-                                                      self.inform("Defragment vault", friendly_error(msg),
-                                                                  danger=True)))
+            self._run_defragment(manager)
+
+        self.vault_task(list_deleted, manager, on_done=ask)
+
+    def _run_defragment(self, manager, auto: bool = False):
+        self.notify("Defragmenting…", 600)
 
         def done(sizes):
             before, after = sizes
             if not self._live(manager):
                 return
+            if self._defrag is not None:             # a defragment, by hand or automatic, restarts the count
+                self._defrag["last"] = time.time()
+                self._save_settings()
+                self._sync_defrag_ui()
             self.refresh_files()
-            self.notify(f"Defragmented: {human_size(before)} -> {human_size(after)}")
+            self.notify(f"{'Automatic defragment' if auto else 'Defragmented'}: "
+                        f"{human_size(before)} -> {human_size(after)}")
+            self.refresh_file_page()
 
-        self.vault_task(list_deleted, manager, on_done=ask)
+        def failed(msg, tb):
+            print(tb, file=sys.stderr)
+            self.notify("")
+            self.inform("Defragment vault", friendly_error(msg), danger=True)
+
+        self.vault_task(run_defragment, manager, on_done=done, on_error=failed)
+
+    # -- automatic defragment (Settings > General > Maintenance) ------------------
+    def _start_defrag_counter(self):
+        self._defrag_postponed = False
+        self._defrag_running = False
+        now = time.time()
+        self._defrag, new = defrag_entry(self._settings, self.vault_path, now)
+        if new:
+            self._save_settings()
+        self._sync_defrag_ui()
+        if defrag_due(self._defrag, now):
+            QTimer.singleShot(1200, self._auto_defragment)
+
+    def _defrag_tick(self):
+        """Every minute while a vault is open: keeps the countdown current and
+        runs the automatic defragment once it falls due (intervals can be as
+        short as an hour). Waits while anything else is running or a dialog is
+        open; after Later it waits for the next open."""
+        if self.manager is None or self._defrag is None:
+            return
+        self._sync_defrag_ui()
+        self._update_status()
+        if self._defrag_postponed or self._defrag_running or not defrag_due(self._defrag, time.time()):
+            return
+        if self._writes or self._job is not None or QApplication.activeModalWidget() is not None:
+            return
+        self._auto_defragment()
+
+    def _auto_defragment(self):
+        """Runs at once when the Recycle Bin is empty; when it has files (which
+        a defragment removes for good) it asks first, and Later asks again the
+        next time the vault opens."""
+        manager = self.manager
+        if manager is None or self._defrag is None or not defrag_due(self._defrag, time.time()):
+            return
+        if self._defrag_running:
+            return
+        self._defrag_running = True
+
+        def check(deleted):
+            self._defrag_running = False
+            if not self._live(manager):
+                return
+            if deleted and not self.confirm(
+                    "Automatic defragment",
+                    f"This vault is due its automatic defragment (every {defrag_interval(self._defrag)}). It "
+                    f"would remove the {len(deleted)} file(s) in the Recycle Bin for good, with older versions "
+                    "of files. Restore anything you still need first, or defragment now.",
+                    "Defragment now", danger=True):
+                self._defrag_postponed = True
+                self.notify("Automatic defragment postponed until this vault opens again")
+                return
+            if self._live(manager):
+                self._run_defragment(manager, auto=True)
+
+        def failed(message, _tb):
+            self._defrag_running = False
+
+        self.vault_task(list_deleted, manager, on_done=check, on_error=failed)
+
+    def set_defrag_settings(self, enabled: bool, hours: int, unit: str = "days"):
+        if self._defrag is None:
+            return
+        self._defrag["enabled"] = bool(enabled)
+        self._defrag["hours"] = max(1, min(DEFRAG_MAX_HOURS, int(hours)))
+        self._defrag["unit"] = unit if unit in ("hours", "days") else "days"
+        self._save_settings()
+        self._sync_defrag_ui()
+        self._update_status()
+
+    def _sync_defrag_ui(self):
+        entry = self._defrag
+        if entry is None:
+            return
+        now = time.time()
+        self.w.vault.settings_page.set_defrag(entry["enabled"], entry["hours"], entry["unit"],
+                                              f"Every {defrag_interval(entry)}. Next: {defrag_text(entry, now)}. "
+                                              f"Counted from {fmt_time(entry['last'])}.")
+        self.w.vault.file_page.row_defrag.set_sub(defrag_text(entry, now))
 
     def restore_deleted(self):
         manager = self.manager
@@ -2284,6 +2919,212 @@ class VaultController(QObject):
                             "data may have been removed by a defragment. The console has details.", danger=True)
 
         self.vault_task(list_deleted, manager, on_done=show)
+
+    def restore_items(self, payloads):
+        """Right-click > Restore on soft-deleted rows (View > Show Soft-Deleted)."""
+        manager = self.manager
+        if manager is None or not payloads:
+            return
+        items = [{"uuid": p["uuid"], "v_ts": p["v_ts"]} for p in payloads]
+
+        def restored(result):
+            ok, failed = result
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.notify(f"Restored {ok} file{'s' if ok != 1 else ''}")
+            if failed:
+                self.inform("Restore finished with errors", f"{failed} file(s) could not be restored; their "
+                            "data may have been removed by a defragment. The console has details.", danger=True)
+
+        self.vault_task(run_restore, manager, items, on_done=restored)
+
+    def move_selection_to(self, dest: str):
+        """Files dropped on a folder of the navigation pane: moved there through
+        the skewer, as Cut and Paste does."""
+        manager = self.manager
+        sel = self._selection()
+        if manager is None or not sel or self._shutting_down:
+            return
+        dest = dest if dest.endswith("/") else dest + "/"
+        folders = [p["path"] for p in sel if p["kind"] == "folder"]
+        if any(dest.startswith(f) for f in folders):
+            return self.inform("Move", "A folder cannot be moved inside itself.", danger=True)
+        entries = [(u, rel) for u, _t, path, rel in self._files_under(sel)
+                   if VaultDatabase._normalize_paths(dest + rel)[0] != path]
+        if not entries:
+            return self.notify("Those items are already in that folder")
+        targets = [(u, VaultDatabase._normalize_paths(dest + rel)[0]) for u, rel in entries]
+        too_long = sum(1 for _u, t in targets if not cli.fits_path_limit(t))
+        if too_long:
+            return self.inform("Move", f"{too_long} path(s) would be longer than "
+                               f"{VaultDatabase.MAX_PATH_BYTES} bytes. Nothing was moved.", danger=True)
+        self._run_edit(editing.run_moves, targets,
+                       lambda r: f"Moved {len(r)} file{'s' if len(r) != 1 else ''} to {dest}")
+
+    # -- View tab ------------------------------------------------------------------
+    def _apply_view_settings(self):
+        view = self._settings["view"]
+        v = self.w.vault
+        v.view_ribbon.set_state(view)
+        ex = v.explorer
+        ex.set_style(view["style"])
+        ex.set_preview_open(view["preview"], by_hand=False)
+        ex.set_nav_visible(view["nav"])
+        ex.set_checkboxes(view["checkboxes"])
+
+    def _view_changed(self, name: str, value):
+        view = self._settings["view"]
+        if view.get(name) == value:
+            return
+        view[name] = value
+        self._settings["view"] = normalise_view(view)
+        self._save_settings()
+        if name == "deleted":
+            if value:
+                self.refresh_files()
+            else:
+                self.deleted = []
+                self._render_files()
+        elif name in ("sort", "desc", "group", "nav"):
+            self._render_files()
+
+    # -- File page ---------------------------------------------------------------
+    def refresh_file_page(self):
+        manager = self.manager
+        if manager is None:
+            return
+        path = self.vault_path
+        try:
+            size = human_size(os.path.getsize(path))
+        except OSError:
+            size = "-"
+        folders = len(all_folders(self.snapshot, self.extra_folders))
+        files = len(self.snapshot)
+        ledger = ledger_path_for(path)
+        worker = self._worker()
+        trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
+        page = self.w.vault.file_page
+        page.set_info({
+            "name": os.path.basename(path), "folder": os.path.dirname(path), "size": size,
+            "items": f"{files} file{'s' if files != 1 else ''} in {folders} folder{'s' if folders != 1 else ''}",
+            "ledger": ledger if os.path.exists(ledger) else "Not written yet: it is created at the first sync",
+            "ledger_exists": os.path.exists(ledger),
+            "defrag": defrag_text(self._defrag, time.time()) if self._defrag else "",
+            "trusted": (f"{trusted} device{'s' if trusted != 1 else ''}" if worker else
+                        "The network is not running"),
+            "version": f"Version {VERSION_LABEL}",
+        })
+        page.set_vaults([e for e in library_entries(self._library) if not same_path(e["path"], path)])
+
+    def _show_in_folder(self, path: str):
+        if not show_in_folder(path):
+            self.inform("Show in folder", f"{path} does not exist.")
+
+    def manage_trusted(self):
+        self.w._switch_tab("Mesh")
+        self.refresh_trusted()
+
+    def switch_vault(self, path: str):
+        """File page > Switch Vault: lock this vault, then open the other one's
+        unlock dialog."""
+        if self.manager is None or self._shutting_down:
+            return
+        if not os.path.isfile(path):
+            return self.inform("Vault not found", f"{path} does not exist any more.", danger=True)
+        self._after_lock = lambda: self.unlock(path)
+        self.lock()
+
+    # -- Settings: Security --------------------------------------------------------
+    def rotate_dek(self):
+        manager = self.manager
+        if manager is None or self._shutting_down:
+            return
+        if self._ghosts:
+            return self.inform("Rotate key", "Save and close the files you are editing first.")
+        worker = self._worker()
+        trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
+        path = self.vault_path
+        dlg = dialogs.RotateKeyDialog(self.w, os.path.basename(path), trusted)
+
+        def submit(mp, wp):
+            self._rotating = True
+            for timer in (self.clock, self.refresher):
+                timer.stop()
+            self.vault_task(run_rotate_dek, manager, mp, wp, on_done=done, on_error=failed)
+
+        def finish(reason):
+            self._rotating = False
+            dlg.done(1)
+            self._after_lock = lambda: self.unlock(path)
+            self._shutdown(reason=reason, locked=True)
+
+        def done(changed):
+            finish("The data encryption key was rotated. Enter the password to open the vault again. Trusted "
+                   "devices must pair with this vault again before they can sync." if changed else
+                   "The key was not rotated, but the vault was locked. Open it again; the console has details.")
+
+        def failed(msg, tb):
+            if getattr(manager, "dek", None):          # still open: the password was wrong
+                self._rotating = False
+                self.clock.start()
+                self.refresher.start()
+                return dlg.fail(friendly_error(msg))
+            print(tb, file=sys.stderr)
+            finish(f"Rotating the key failed ({friendly_error(msg)}). The vault was locked; open it again.")
+
+        dlg.submitted.connect(submit)
+        dlg.exec()
+
+    def rename_vault(self):
+        if self.manager is None or self._shutting_down:
+            return
+        if self._ghosts:
+            return self.inform("Change vault name", "Save and close the files you are editing first.")
+        old = self.vault_path
+        stem = os.path.splitext(os.path.basename(old))[0]
+        dlg = dialogs.TextInputDialog(self.w, "Change vault name",
+                                      "The vault locks, its file is renamed, and you enter its password again. "
+                                      "Other devices keep their own copies and names.",
+                                      "New name", stem, "Rename and lock")
+        if not dlg.exec():
+            return
+        name = dlg.value()
+        name = name[:-5] if name.lower().endswith(".scaf") else name
+        problem = valid_vault_name(name)
+        if problem:
+            return self.inform("Change vault name", problem, danger=True)
+        if name + ".scaf" == os.path.basename(old):
+            return
+        new_path = os.path.join(os.path.dirname(old), name + ".scaf")
+        if os.path.exists(new_path) and not same_path(new_path, old):
+            return self.inform("Change vault name", f"{name}.scaf already exists in that folder.", danger=True)
+        self._after_lock = lambda: self._finish_rename(old, name + ".scaf")
+        self.lock()
+
+    def _finish_rename(self, old: str, new_name: str):
+        try:
+            new = rename_vault_files(old, new_name)
+        except Exception as exc:                      # noqa: BLE001 - shown to the user
+            self.inform("Change vault name", f"The vault was not renamed: {exc}", danger=True)
+            return self.unlock(old)
+        lib = self._library
+        lib["known"] = [new if same_path(p, old) else p for p in lib["known"]]
+        if not any(same_path(p, new) for p in lib["known"]):
+            lib["known"].append(new)
+        lib["hidden"] = [p for p in lib["hidden"] if not same_path(p, old)]
+        self._save_library()
+        move_defrag_entry(self._settings, old, new)
+        self._save_settings()
+        self.reload_vault_list()
+        self.unlock(new)
+
+    # -- Settings: Customize Ribbon ------------------------------------------------
+    def apply_ribbon_layout(self, layout):
+        self._settings["ribbon"] = ribbon_layout.normalise(layout)
+        self.w.apply_ribbon_layout(self._settings["ribbon"])
+        self._save_settings()
+        self.notify("Ribbon updated", 4)
 
     def show_properties(self):
         sel = self._selection()

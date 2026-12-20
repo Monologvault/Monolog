@@ -10,6 +10,81 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.3] (Alpha) — 2026-12-20
+
+Release notes: [docs/release-notes/0.1.3-alpha.md](docs/release-notes/0.1.3-alpha.md).
+It changes only the desktop app's interface. It pairs and syncs with 0.1.1 and 0.1.2, and opens
+their vaults unchanged.
+
+### Added
+- **Themes.** Settings > General > Appearance: White, Dark or System (follows the computer's
+  setting), in the default colours or one of five pastels (Rose, Butter, Mint, Sky, Lavender).
+  Text is always black or white, whichever is easier to read on that colour, and every theme
+  meets the WCAG AA contrast level. The theme applies to the vault list and every vault.
+- **File page**, in place of the File menu (Esc goes back):
+  - Vault Properties: the vault file, its folder and its sync ledger (each with Show in
+    Explorer), size, number of files and folders, state, next automatic defragment (with
+    Defrag now) and trusted devices (with Manage…).
+  - Switch Vault, Lock Vault, Help and Exit. Lock Vault and Exit ask first, with No as the default
+    (the ribbon's Exit Vault does not ask).
+  - Export entire vault is shown greyed out: it comes in a later version.
+- **View tab** (no longer a placeholder):
+  - Preview Pane, Navigation Pane (a folder tree; drag files onto a folder to move them) and
+    Item Checkboxes.
+  - Details, Large Icons and List.
+  - Sort by name, date, size, type or sync state, ascending or descending; Group by sync state,
+    type or date (in Details).
+  - Show Soft-Deleted: files in the Recycle Bin appear struck through in their folders; right-click
+    one to restore it.
+  - Every choice is remembered.
+- **Settings tab** (no longer a placeholder):
+  - General > Maintenance: **automatic defragment**, on by default, every 30 days, per vault. The
+    interval is set with a number, a unit (hours or days) and a slider that snaps to its ticks:
+    from 1 hour to 180 days. It runs once due, when the vault opens or while it is open. If the
+    Recycle Bin has files it asks first, because a defragment removes them for good. A manual
+    defragment restarts the count. After updating, the count starts the first time each vault is
+    opened.
+  - General > Security: **Rotate DEK (Sever & Isolate)** (master password and PIN; every trusted
+    device must pair again; the vault locks afterwards), **Change vault name** (renames the .scaf
+    file and moves its sync ledger; the vault locks and asks for its password again) and Change
+    password, moved here. Permanently delete vault is shown greyed out.
+  - Customize Ribbon: show, hide and reorder the Home, View and Mesh tabs, their groups and their
+    buttons, with a preview. A hidden command still works from its shortcut, and key tips never
+    change. File and Settings cannot be hidden.
+- The status bar shows the next automatic defragment, Pairing Mode and the number of trusted
+  devices. On a narrow window it drops the least important of these first.
+
+- **Search** finds files in the current folder and all its subfolders, straight from the vault's
+  file map, ignoring case. Click the magnifier or press Enter to search at once; typing searches
+  after a short pause. Deleted files are never included. The status bar counts the matches.
+- **Preview pane:** click the file or folder name to rename it there, with the cursor where you
+  clicked; double-click to select the name without its extension. Enter renames, Esc cancels.
+  Click into any other detail to place the cursor and select or copy it.
+
+### Changed
+- **Renaming a file can no longer change its extension.** Only the name in front of it can
+  change, in the Rename box, in the preview pane and in the CLI; the extension cannot be edited,
+  removed, or added to a file that has none. The vault map refuses it too, before anything is
+  written. Folders can still take any name, and a rename that comes from a paired device is
+  applied as sent.
+- The "MonoLog" bar at the top of the window is gone; the window's own title already names the
+  app, and the room goes to the vault.
+- Neutral icons (Rename, Move to Recycle Bin, Restore Deleted and others) take a shade of the
+  chosen colour theme, like the rest of the ribbon.
+- Drop-down lists (Sort by, Group by, the defragment unit) show an arrow.
+- The preview pane wraps long details (a UUID, a long name) instead of cutting them off.
+- View and Settings no longer hide on narrow windows.
+- On a narrow window the navigation pane narrows, then hides, after the preview pane has folded.
+
+### Fixed
+- A crash that could happen when a ribbon or a page was rebuilt after a zoom change.
+
+### Security
+- Newly found, not fixed yet: **M13** (medium). Deleting a file again within the same second as
+  restoring it fails with a database error and leaves the vault's file map and chunk map out of
+  step. It is present in every release since 0.1.0 and is listed in SECURITY.md; the fix is
+  planned for 0.2.x.
+
 ## [0.1.2] (Alpha) — 2026-12-19
 
 Release notes: [docs/release-notes/0.1.2-alpha.md](docs/release-notes/0.1.2-alpha.md).
@@ -105,7 +180,8 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/Monologvault/monolog/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Monologvault/monolog/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Monologvault/monolog/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Monologvault/monolog/releases/tag/v0.1.0

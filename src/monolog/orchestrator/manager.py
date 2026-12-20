@@ -595,22 +595,13 @@ class VaultManager:
     def rename_file(self, uuid: bytes, v_ts: int, new_virtual_path: str, override_v_ts: int = None):
         with self.io_lock:
             new_v_ts = override_v_ts if override_v_ts else int(time.time())
-            
-            old_meta = self.vaultdb.get_meta(uuid, v_ts)
-            if not old_meta:
-                raise FileNotFoundError("Original file metadata not found")
-                
-            safe_path = self.vaultdb.assign_name(new_virtual_path)
-            VaultDatabase.check_path_length(safe_path)
 
-            self.vaultdb.delete_file(uuid, v_ts, new_v_ts)
-            
-            meta_dict = {
-                "size_bytes": old_meta["size_bytes"],
-                "created_at": old_meta["created_at"],
-                "is_active": True
-            }
-            self.vaultdb.inmo_file(uuid, new_v_ts, safe_path, meta_dict)
+            # A local rename can change only the name, never the extension
+            # (VaultDatabase.rename_file refuses it before writing anything).
+            # A peer's rename (override_v_ts) is applied as sent, so that both
+            # devices keep the same path.
+            self.vaultdb.rename_file(uuid, v_ts, new_v_ts, new_virtual_path,
+                                     keep_extension=not override_v_ts)
             
             chunks = self.hashmap.get_meta(uuid, v_ts)
             self.hashmap.add_file(uuid, new_v_ts, chunks)

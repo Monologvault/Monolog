@@ -1,45 +1,22 @@
 """QSS for the MonoLog desktop app.
 
-Every value below comes from the Figma file "SecureVault Monolog - V2 GUI",
-page "Monolog V3 - square" (frames: Home tab, Mesh tab, Welcome: vault picker,
-Welcome: unlock dialog, Welcome: clone from peer). The design uses square
-corners everywhere; the only radius is the 4 px progress track.
+Every value comes from the Figma file "SecureVault Monolog - V2 GUI", page
+"Monolog V3 - square". The design uses square corners everywhere; the only
+radius is the 4 px progress track.
+
+The colours come from the current theme (theme.py): apply(palette) fills
+_TEMPLATE and updates the module-level tokens below, which code that paints
+by hand (row delegates, key tips, the selection band) reads at paint time.
+Always read them as styles.TEXT, never `from styles import TEXT`.
 """
+import os
+import tempfile
+
+from monolog.gui import theme
 
 FONT_FAMILY = "IBM Plex Sans"
 FALLBACK_FAMILIES = ("Segoe UI", "Helvetica Neue", "Arial")
 
-# ---- Design tokens -------------------------------------------------------
-TEXT = "#1f2430"            # primary text
-TEXT_MUTED = "#5d6678"      # secondary text, captions, inactive tabs
-CHROME = "#f0f2f5"          # title bar, tab strip, status bar, icon tiles
-SURFACE = "#f6f7f9"         # ribbon, preview pane, mesh body
-WHITE = "#ffffff"
-BORDER = "#dfe3ea"          # chrome borders and dividers
-BORDER_CONTROL = "#cfd5df"  # inputs, small buttons, menus
-DIVIDER_SOFT = "#eef0f4"    # row dividers inside panels
-MENU_SEP = "#e3e7ee"        # menu separators, progress track
-MENU_HOVER = "#eef1f6"
-ACCENT = "#2b6fd0"
-ACCENT_ROW = "rgba(43, 111, 208, 0.12)"    # #2b6fd01f selected row
-ACCENT_TILE = "rgba(43, 111, 208, 0.06)"   # #2b6fd00f selected vault tile
-FILE_TAB = "#4a505c"
-TOGGLE_ON = "#e4e8ef"
-CHIP_LOCKED_BG = "#e4e8ef"
-CHIP_UNLOCKED_BG = "#d4e8da"
-CHIP_UNLOCKED_TEXT = "#2f6b45"
-DANGER = "#a8433f"
-DANGER_BG = "#fdecec"
-DANGER_BORDER = "#e3b5b2"
-COUNTDOWN_TEXT = "#c62828"                 # variable countdown/text/light
-COUNTDOWN_BG = "rgba(198, 40, 40, 0.10)"   # #c628281a
-DASHED = "#b8bfcc"
-THUMB_BG = "#d5dae3"
-SCRIM = "rgba(0, 0, 0, 0.35)"              # #00000059
-DIALOG_BORDER = "#5d6678"
-PROGRESS_TRACK = "#e3e7ee"
-PROGRESS_INGEST = "#2b6fd0"
-PROGRESS_MESH = "#34c77b"
 SHADOW = (0, 0, 0, 71)                     # #00000047, offset 3/3, no blur
 
 # Sync dot colours, as rendered by the dot SVGs.
@@ -47,22 +24,97 @@ DOT_SYNCED = "dot_synced.svg"
 DOT_PENDING = "dot_pending.svg"
 DOT_LOCAL = "dot_local.svg"
 
+# Colour tokens (set by apply(); listed here for readers and linters).
+TEXT = TEXT_MUTED = TEXT_DISABLED = CHROME = SURFACE = BASE = WHITE = TABSTRIP = WELCOME = ""
+BORDER = BORDER_CONTROL = DIVIDER_SOFT = MENU_SEP = MENU_HOVER = HOVER = ROW_HOVER = ""
+ACCENT = ACCENT_TEXT = ACCENT_HOVER = ACCENT_DISABLED = ON_ACCENT = ACCENT_ROW = ACCENT_TILE = ""
+ACCENT_BAND = FILE_TAB = FILE_TAB_HOVER = ON_FILE_TAB = TOGGLE_ON = ""
+CHIP_LOCKED_BG = CHIP_UNLOCKED_BG = CHIP_UNLOCKED_TEXT = ""
+DANGER = DANGER_HOVER = ON_DANGER = DANGER_BG = DANGER_BG_HOVER = DANGER_BORDER = ""
+COUNTDOWN_TEXT = COUNTDOWN_FILL = COUNTDOWN_BG = DASHED = THUMB_BG = SCRIM = DIALOG_BORDER = ""
+PROGRESS_TRACK = PROGRESS_INGEST = PROGRESS_MESH = ICON = KEYTIP_BG = KEYTIP_TEXT = ""
+DARK = False
+STYLESHEET = ""
+
 
 def _families() -> str:
     names = (FONT_FAMILY,) + FALLBACK_FAMILIES
     return ", ".join(f'"{n}"' for n in names)
 
 
-STYLESHEET = f"""
+_CHECK_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none">'
+              '<path d="M3 7.2L5.8 10L11 4" stroke="{colour}" stroke-width="1.8" stroke-linecap="round" '
+              'stroke-linejoin="round"/></svg>')
+
+
+_ARROW_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none">'
+              '<path d="M2 3.5L5 6.5L8 3.5" stroke="{colour}" stroke-width="1.5" stroke-linecap="round" '
+              'stroke-linejoin="round"/></svg>')
+
+
+def _style_image(kind: str, template: str, colour: str) -> str:
+    """A small SVG in colour, for the stylesheet. Qt stylesheets take images
+    only from files, so it is written once to the temp folder."""
+    folder = os.path.join(tempfile.gettempdir(), "monolog-gui")
+    path = os.path.join(folder, f"{kind}-{colour.lstrip('#')}.svg")
+    try:
+        if not os.path.exists(path):
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(template.format(colour=colour))
+    except OSError:
+        return ""
+    return path.replace("\\", "/")
+
+
+def _check_image(colour: str) -> str:
+    """A check mark for check boxes, in colour."""
+    return _style_image("check", _CHECK_SVG, colour)
+
+
+def build(palette: dict) -> str:
+    """The app stylesheet for a palette from theme.palette()."""
+    return _TEMPLATE.format(**_values(palette))
+
+
+def _values(palette: dict) -> dict:
+    values = {}
+    for key, value in palette.items():
+        if isinstance(value, tuple) and len(value) == 2 and str(value[0]).startswith("#"):
+            value = theme.rgba(value)           # (colour, alpha) fill
+        values[key] = value
+    values["CHECK_IMAGE"] = _check_image(palette["ON_ACCENT"])
+    values["ARROW_IMAGE"] = _style_image("arrow", _ARROW_SVG, palette["TEXT_MUTED"])
+    values["ARROW_IMAGE_OFF"] = _style_image("arrow", _ARROW_SVG, palette["TEXT_DISABLED"])
+    values["WHITE"] = values["BASE"]
+    values["COUNTDOWN_BG"] = values["COUNTDOWN_FILL"]
+    values["PROGRESS_INGEST"] = values["ACCENT"]
+    values["FAMILIES"] = _families()
+    return values
+
+
+def apply(palette: dict):
+    """Make palette the current one: tokens and STYLESHEET. theme.apply()
+    calls this; it does not restyle the app by itself."""
+    values = _values(palette)
+    g = globals()
+    for key, value in values.items():
+        if key.isupper():
+            g[key] = value
+    g["STYLESHEET"] = _TEMPLATE.format(**values)
+
+
+_TEMPLATE = """
 * {{
-    font-family: {_families()};
+    font-family: {FAMILIES};
     font-size: 13px;
     color: {TEXT};
 }}
 
-QMainWindow, #root, #welcomePage, #vaultPage {{
-    background: {WHITE};
+QMainWindow, #root, #vaultPage {{
+    background: {BASE};
 }}
+#welcomePage {{ background: {WELCOME}; }}
 
 /* ---------- Title bar ---------- */
 #titleBar {{
@@ -81,16 +133,16 @@ QMainWindow, #root, #welcomePage, #vaultPage {{
 #stateChip[state="locked"] {{ background: {CHIP_LOCKED_BG}; color: {TEXT_MUTED}; }}
 
 /* ---------- Tab strip ---------- */
-#tabStrip {{ background: {WHITE}; border: none; }}
+#tabStrip {{ background: {TABSTRIP}; border: none; }}
 #fileTab {{
     background: {FILE_TAB};
-    color: {WHITE};
+    color: {ON_FILE_TAB};
     border: none;
     font-size: 13px;
     min-width: 60px; max-width: 60px;
     min-height: 34px; max-height: 34px;
 }}
-#fileTab:hover {{ background: #3e434d; }}
+#fileTab:hover, #fileTab[active="true"] {{ background: {FILE_TAB_HOVER}; }}
 #fileTab::menu-indicator {{ image: none; width: 0px; }}
 QPushButton#ribbonTab {{
     background: transparent;
@@ -112,9 +164,9 @@ QPushButton#ribbonTab:checked {{
     border-top: 2px solid {ACCENT};
     border-bottom: none;
 }}
-QPushButton#ribbonTab:disabled {{ color: #a3aab8; }}
+QPushButton#ribbonTab:disabled {{ color: {TEXT_DISABLED}; }}
 
-#countdown {{ background: {COUNTDOWN_BG}; border: none; }}
+#countdown {{ background: {COUNTDOWN_FILL}; border: none; }}
 #countdownText {{ color: {COUNTDOWN_TEXT}; font-weight: 600; font-size: 12px; }}
 
 /* ---------- Ribbon ---------- */
@@ -131,9 +183,9 @@ QToolButton#ribbonButton, QToolButton#ribbonToggle {{
     font-size: 12px;
     padding-top: 8px;
 }}
-QToolButton#ribbonButton:hover, QToolButton#ribbonToggle:hover {{ background: #eceff4; }}
+QToolButton#ribbonButton:hover, QToolButton#ribbonToggle:hover {{ background: {HOVER}; }}
 QToolButton#ribbonButton:pressed {{ background: {TOGGLE_ON}; }}
-QToolButton#ribbonButton:disabled {{ color: #a3aab8; }}
+QToolButton#ribbonButton:disabled {{ color: {TEXT_DISABLED}; }}
 QToolButton#ribbonToggle:checked {{ background: {TOGGLE_ON}; }}
 QToolButton#exitButton {{
     background: {DANGER_BG};
@@ -143,23 +195,23 @@ QToolButton#exitButton {{
     font-size: 12px;
     padding-top: 6px;
 }}
-QToolButton#exitButton:hover {{ background: #fbdede; }}
+QToolButton#exitButton:hover {{ background: {DANGER_BG_HOVER}; }}
 
 /* ---------- Address row ---------- */
-#addressRow {{ background: {WHITE}; border: none; border-bottom: 1px solid {BORDER}; }}
-#breadcrumb {{ background: {WHITE}; border: 1px solid {BORDER}; }}
+#addressRow {{ background: {BASE}; border: none; border-bottom: 1px solid {BORDER}; }}
+#breadcrumb {{ background: {BASE}; border: 1px solid {BORDER}; }}
 QPushButton#crumb {{
     background: transparent; border: none; padding: 0px;
     color: {TEXT_MUTED}; font-size: 13px;
 }}
-QPushButton#crumb:hover {{ color: {ACCENT}; }}
+QPushButton#crumb:hover {{ color: {ACCENT_TEXT}; }}
 QPushButton#crumbCurrent {{
     background: transparent; border: none; padding: 0px;
     color: {TEXT}; font-size: 13px; font-weight: 600;
 }}
 #crumbSep {{ color: {TEXT_MUTED}; font-size: 13px; }}
 QLineEdit#search {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER};
     padding: 0px 11px;
     min-height: 28px; max-height: 28px;
@@ -170,7 +222,7 @@ QLineEdit#search {{
 QLineEdit#search:focus {{ border: 1px solid {ACCENT}; }}
 
 /* ---------- File list ---------- */
-#explorer {{ background: {WHITE}; border: none; }}
+#explorer {{ background: {BASE}; border: none; }}
 #explorer[dragActive="true"] {{
     background: {ACCENT_ROW};
     border: 1px dashed {ACCENT};
@@ -184,7 +236,7 @@ QTreeWidget#fileList, QTreeWidget#trustedTable {{
 QTreeWidget#fileList::item, QTreeWidget#trustedTable::item {{ border: none; padding: 0px; }}
 QHeaderView {{ background: transparent; border: none; }}
 QHeaderView::section {{
-    background: {WHITE};
+    background: {BASE};
     color: {TEXT_MUTED};
     font-size: 12px;
     border: none;
@@ -206,7 +258,7 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; 
 
 /* ---------- Context menu ---------- */
 QMenu {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     padding: 0px;
 }}
@@ -217,14 +269,14 @@ QMenu::item {{
     color: {TEXT};
 }}
 QMenu::item:selected {{ background: {MENU_HOVER}; }}
-QMenu::item:disabled {{ color: #a3aab8; }}
+QMenu::item:disabled {{ color: {TEXT_DISABLED}; }}
 QMenu::separator {{ height: 1px; background: {MENU_SEP}; margin: 2px 0px; }}
 
 /* ---------- Preview pane ---------- */
 #previewPane {{ background: {SURFACE}; border: none; border-left: 1px solid {BORDER}; }}
 #previewTitle {{ color: {TEXT_MUTED}; font-size: 16px; }}
 QToolButton#paneToggle {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
 }}
@@ -233,10 +285,15 @@ QToolButton#paneToggle:hover {{ background: {MENU_HOVER}; }}
 #previewName {{ font-weight: 600; font-size: 14px; color: {TEXT}; }}
 #previewKey {{ color: {TEXT_MUTED}; font-size: 12px; }}
 #previewValue {{ color: {TEXT}; font-size: 12px; }}
+QTextEdit#previewName, QTextEdit#previewValue {{
+    background: transparent; border: none; padding: 0;
+    selection-background-color: {ACCENT}; selection-color: {ON_ACCENT};
+}}
+QTextEdit#previewName[editing="true"] {{ background: {BASE}; border: 1px solid {ACCENT}; padding: 2px 3px; }}
 #previewEmpty {{ color: {TEXT_MUTED}; font-size: 12px; }}
 
 /* ---------- Progress pop-ups ---------- */
-#progressCard {{ background: {WHITE}; border: 1px solid {BORDER}; }}
+#progressCard {{ background: {BASE}; border: 1px solid {BORDER}; }}
 #cardHeader, #cardFooter, #cardBadge {{ color: {TEXT_MUTED}; font-size: 12px; }}
 #cardTitle {{ font-weight: 600; font-size: 13px; color: {TEXT}; }}
 #cardPercent {{ color: {TEXT}; font-size: 12px; }}
@@ -258,10 +315,10 @@ QProgressBar#meshBar::chunk {{ background: {PROGRESS_MESH}; border-radius: 4px; 
 
 /* ---------- Mesh tab ---------- */
 #meshBody {{ background: {SURFACE}; border: none; }}
-#panel {{ background: {WHITE}; border: 1px solid {BORDER}; }}
-#panelHeader {{ background: {WHITE}; border: none; border-bottom: 1px solid {BORDER}; }}
+#panel {{ background: {BASE}; border: 1px solid {BORDER}; }}
+#panelHeader {{ background: {BASE}; border: none; border-bottom: 1px solid {BORDER}; }}
 #panelTitle {{ font-weight: 600; font-size: 13px; color: {TEXT}; }}
-#peerRow {{ background: {WHITE}; border: none; border-top: 1px solid {DIVIDER_SOFT}; }}
+#peerRow {{ background: {BASE}; border: none; border-top: 1px solid {DIVIDER_SOFT}; }}
 #peerName {{ font-size: 13px; color: {TEXT}; }}
 #peerSub {{ font-size: 11px; color: {TEXT_MUTED}; }}
 #peerState {{ font-size: 13px; color: {TEXT_MUTED}; }}
@@ -269,7 +326,7 @@ QProgressBar#meshBar::chunk {{ background: {PROGRESS_MESH}; border-radius: 4px; 
 
 /* ---------- Buttons ---------- */
 QPushButton#smallButton {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     color: {TEXT};
     font-size: 12px;
@@ -277,9 +334,9 @@ QPushButton#smallButton {{
     min-height: 26px; max-height: 26px;
 }}
 QPushButton#smallButton:hover {{ background: {MENU_HOVER}; }}
-QPushButton#smallButton:disabled {{ color: #a3aab8; }}
+QPushButton#smallButton:disabled {{ color: {TEXT_DISABLED}; }}
 QToolButton#iconButton, QToolButton#iconButtonDanger {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
     padding: 0px;
@@ -287,7 +344,7 @@ QToolButton#iconButton, QToolButton#iconButtonDanger {{
 QToolButton#iconButtonDanger {{ border: 1px solid {DANGER_BORDER}; }}
 QToolButton#iconButton:hover, QToolButton#iconButtonDanger:hover {{ background: {MENU_HOVER}; }}
 QPushButton#secondaryButton {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     color: {TEXT};
     font-size: 12px;
@@ -298,29 +355,29 @@ QPushButton#secondaryButton:hover {{ background: {MENU_HOVER}; }}
 QPushButton#primaryButton {{
     background: {ACCENT};
     border: 1px solid {ACCENT};
-    color: {WHITE};
+    color: {ON_ACCENT};
     font-size: 12px;
     padding: 0px 12px;
     min-height: 34px; max-height: 34px;
 }}
-QPushButton#primaryButton:hover {{ background: #255fb3; }}
-QPushButton#primaryButton:disabled {{ background: #9dbbe6; border-color: #9dbbe6; }}
+QPushButton#primaryButton:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#primaryButton:disabled {{ background: {ACCENT_DISABLED}; border-color: {ACCENT_DISABLED}; }}
 QPushButton#dangerButton {{
     background: {DANGER};
     border: 1px solid {DANGER};
-    color: {WHITE};
+    color: {ON_DANGER};
     font-size: 12px;
     padding: 0px 12px;
     min-height: 34px; max-height: 34px;
 }}
-QPushButton#dangerButton:hover {{ background: #933936; }}
+QPushButton#dangerButton:hover {{ background: {DANGER_HOVER}; }}
 
 /* ---------- Welcome ---------- */
 #welcomeTitle {{ font-weight: 600; font-size: 28px; color: {TEXT}; }}
 #welcomeSubtitle {{ font-size: 14px; color: {TEXT_MUTED}; }}
 #sectionTitle {{ font-weight: 600; font-size: 16px; color: {TEXT}; }}
 QToolButton#squareButton {{
-    background: {WHITE};
+    background: {BASE};
     border: 1px solid {BORDER_CONTROL};
     min-width: 26px; max-width: 26px; min-height: 26px; max-height: 26px;
     padding: 0px;
@@ -328,11 +385,11 @@ QToolButton#squareButton {{
 QToolButton#squareButton:hover {{ background: {MENU_HOVER}; }}
 QToolButton#squareButton:checked {{ background: {ACCENT_TILE}; border: 1px solid {ACCENT}; }}
 QScrollArea#welcomeScroll, #welcomeScrollBody {{ background: transparent; border: none; }}
-QScrollArea#pageScroll, QScrollArea#pageScroll > #qt_scrollarea_viewport {{ background: {WHITE}; border: none; }}
+QScrollArea#pageScroll, QScrollArea#pageScroll > #qt_scrollarea_viewport {{ background: {BASE}; border: none; }}
 QScrollArea#peerScroll, QScrollArea#peerScroll > #qt_scrollarea_viewport, #peerList {{ background: transparent; border: none; }}
 QScrollArea#previewScroll, QScrollArea#previewScroll > #qt_scrollarea_viewport, #previewBody {{ background: transparent; border: none; }}
 QScrollArea#sheetScroll, QScrollArea#sheetScroll > #qt_scrollarea_viewport, #sheetBody {{ background: transparent; border: none; }}
-#vaultTile {{ background: {WHITE}; border: 1px solid {BORDER}; }}
+#vaultTile {{ background: {BASE}; border: 1px solid {BORDER}; }}
 #vaultTile:hover {{ border: 1px solid {BORDER_CONTROL}; }}
 #vaultTile[selected="true"] {{ background: {ACCENT_TILE}; border: 1px solid {ACCENT}; }}
 #tileIconBg {{ background: {CHROME}; border: none; }}
@@ -345,13 +402,13 @@ QScrollArea#sheetScroll, QScrollArea#sheetScroll > #qt_scrollarea_viewport, #she
 
 /* ---------- Dialogs ---------- */
 #scrim {{ background: {SCRIM}; }}
-#dialogCard {{ background: {WHITE}; border: 1px solid {DIALOG_BORDER}; }}
+#dialogCard {{ background: {BASE}; border: 1px solid {DIALOG_BORDER}; }}
 #dialogTitle {{ font-weight: 600; font-size: 16px; color: {TEXT}; }}
 #dialogTitleDanger {{ font-weight: 600; font-size: 16px; color: {DANGER}; }}
 #dialogSubtitle {{ font-size: 12px; color: {TEXT_MUTED}; }}
 #fieldLabel {{ font-size: 12px; color: {TEXT_MUTED}; }}
 #dialogError {{ font-size: 12px; color: {DANGER}; }}
-#fieldBox {{ background: {WHITE}; border: 1px solid {BORDER_CONTROL}; }}
+#fieldBox {{ background: {BASE}; border: 1px solid {BORDER_CONTROL}; }}
 #fieldBox[focused="true"] {{ border: 1px solid {ACCENT}; }}
 QLineEdit#fieldInput {{
     background: transparent; border: none; padding: 0px;
@@ -362,9 +419,93 @@ QPushButton#fieldShow {{
     background: transparent; border: none; padding: 0px;
     color: {TEXT_MUTED}; font-size: 12px;
 }}
-QPushButton#fieldShow:hover {{ color: {ACCENT}; }}
+QPushButton#fieldShow:hover {{ color: {ACCENT_TEXT}; }}
 #pinDigits {{ font-weight: 600; font-size: 40px; color: {TEXT}; letter-spacing: 8px; }}
-#listBox {{ background: {WHITE}; border: 1px solid {BORDER}; }}
+#listBox {{ background: {BASE}; border: 1px solid {BORDER}; }}
 #bodyText {{ font-size: 13px; color: {TEXT}; }}
-QToolTip {{ background: {WHITE}; color: {TEXT}; border: 1px solid {BORDER_CONTROL}; padding: 4px; font-size: 12px; }}
+QToolTip {{ background: {BASE}; color: {TEXT}; border: 1px solid {BORDER_CONTROL}; padding: 4px; font-size: 12px; }}
+
+/* ---------- View tab (0.1.3) ---------- */
+#comboCaption {{ color: {TEXT_MUTED}; font-size: 11px; }}
+QComboBox#ribbonCombo {{
+    background: {BASE}; border: 1px solid {BORDER_CONTROL}; color: {TEXT};
+    font-size: 12px; padding: 0px 8px; min-height: 26px; max-height: 26px;
+}}
+QComboBox#ribbonCombo:hover {{ border: 1px solid {ACCENT}; }}
+QComboBox#ribbonCombo::drop-down, QComboBox#freqUnit::drop-down {{ border: none; width: 20px; }}
+QComboBox#ribbonCombo::down-arrow, QComboBox#freqUnit::down-arrow {{
+    image: url("{ARROW_IMAGE}"); width: 10px; height: 10px;
+}}
+QComboBox#ribbonCombo::down-arrow:disabled, QComboBox#freqUnit::down-arrow:disabled {{ image: url("{ARROW_IMAGE_OFF}"); }}
+QComboBox#ribbonCombo QAbstractItemView {{
+    background: {BASE}; color: {TEXT}; border: 1px solid {BORDER_CONTROL};
+    selection-background-color: {MENU_HOVER}; selection-color: {TEXT}; outline: 0;
+}}
+QToolButton#orderButton {{
+    background: {BASE}; border: 1px solid {BORDER_CONTROL}; color: {TEXT}; font-size: 14px; padding: 0px;
+}}
+QToolButton#orderButton:hover {{ background: {MENU_HOVER}; }}
+QTreeWidget#navTree {{
+    background: {SURFACE}; border: none; border-right: 1px solid {BORDER}; outline: 0;
+    font-size: 13px; padding-top: 6px;
+}}
+QTreeWidget#navTree::item {{ min-height: 30px; color: {TEXT}; border: none; }}
+QTreeWidget#navTree::item:hover {{ background: {HOVER}; }}
+QTreeWidget#navTree::item:selected {{ background: {TOGGLE_ON}; color: {TEXT}; font-weight: 600; }}
+QListWidget#fileGrid {{ background: transparent; border: none; outline: 0; font-size: 13px; }}
+QListWidget#fileGrid::item {{ color: {TEXT}; border: none; padding: 2px; }}
+QListWidget#fileGrid::item:hover {{ background: {ROW_HOVER}; }}
+QListWidget#fileGrid::item:selected {{ background: {ACCENT_ROW}; color: {TEXT}; }}
+
+/* ---------- File and Settings pages (0.1.3) ---------- */
+#backstage {{ background: {BASE}; }}
+#sideNav {{ background: {SURFACE}; border: none; border-right: 1px solid {BORDER}; }}
+QPushButton#navItem {{
+    background: transparent; border: none; border-left: 3px solid transparent;
+    color: {TEXT}; font-size: 13px; text-align: left; padding: 0px 17px;
+}}
+QPushButton#navItem:hover {{ background: {HOVER}; }}
+QPushButton#navItem:checked {{ background: {TOGGLE_ON}; border-left: 3px solid {ACCENT}; font-weight: 600; }}
+QScrollArea#backstageScroll, QScrollArea#backstageScroll > #qt_scrollarea_viewport, #backstageBody {{
+    background: {BASE}; border: none;
+}}
+#pageTitle {{ font-weight: 600; font-size: 18px; color: {TEXT}; }}
+#pageSubtitle {{ font-size: 12px; color: {TEXT_MUTED}; }}
+#cardCaption {{ font-size: 12px; color: {TEXT_MUTED}; }}
+#card {{ background: {BASE}; border: 1px solid {BORDER}; }}
+#cardLine {{ background: {DIVIDER_SOFT}; border: none; }}
+#cardRow {{ background: transparent; border: none; }}
+#rowTitle {{ font-size: 13px; color: {TEXT}; }}
+#rowTitle:disabled, #rowSub:disabled, #rowTitleDanger:disabled {{ color: {TEXT_DISABLED}; }}
+#rowTitleDanger {{ font-size: 13px; color: {DANGER}; }}
+#rowSub {{ font-size: 12px; color: {TEXT_MUTED}; }}
+#sliderValue {{ font-size: 13px; font-weight: 600; color: {TEXT}; }}
+QPushButton#segment {{
+    background: {BASE}; border: 1px solid {BORDER_CONTROL}; color: {TEXT};
+    font-size: 12px; padding: 0px 12px;
+}}
+QPushButton#segment:hover {{ background: {MENU_HOVER}; }}
+QPushButton#segment:checked {{ background: {TOGGLE_ON}; border: 1px solid {ACCENT}; font-weight: 600; }}
+QCheckBox {{ color: {TEXT}; font-size: 13px; spacing: 8px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {TEXT_MUTED}; background: {BASE}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; image: url("{CHECK_IMAGE}"); }}
+QCheckBox::indicator:disabled {{ border: 1px solid {TEXT_DISABLED}; }}
+QSpinBox#freqValue, QComboBox#freqUnit {{
+    background: {BASE}; border: 1px solid {BORDER_CONTROL}; color: {TEXT}; font-size: 12px; padding: 0px 6px;
+}}
+QSpinBox#freqValue:hover, QComboBox#freqUnit:hover, QSpinBox#freqValue:focus {{ border: 1px solid {ACCENT}; }}
+QSpinBox#freqValue:disabled, QComboBox#freqUnit:disabled {{ color: {TEXT_DISABLED}; border: 1px solid {BORDER}; }}
+QComboBox#freqUnit QAbstractItemView {{
+    background: {BASE}; color: {TEXT}; border: 1px solid {BORDER_CONTROL};
+    selection-background-color: {MENU_HOVER}; selection-color: {TEXT}; outline: 0;
+}}
+QTreeWidget#ribbonTree {{ background: {BASE}; border: 1px solid {BORDER}; outline: 0; font-size: 13px; padding: 6px; }}
+QTreeWidget#ribbonTree::item {{ min-height: 28px; color: {TEXT}; }}
+QTreeWidget#ribbonTree::item:selected {{ background: {ACCENT_ROW}; color: {TEXT}; }}
+QTreeWidget#ribbonTree::indicator {{ width: 14px; height: 14px; border: 1px solid {TEXT_MUTED}; background: {BASE}; }}
+QTreeWidget#ribbonTree::indicator:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; image: url("{CHECK_IMAGE}"); }}
+#ribbonPreview {{ background: {SURFACE}; border: 1px solid {BORDER}; }}
+#previewChip {{ background: {BASE}; border: 1px solid {BORDER_CONTROL}; color: {TEXT}; font-size: 12px; padding: 5px 12px; }}
 """
+
+apply(theme.palette("light", theme.DEFAULT_COLOUR))
