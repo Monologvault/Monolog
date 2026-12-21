@@ -19,6 +19,10 @@ class DesktopDiscover(ServiceListener):
         self.my_port = None
         self.mdns_safe_hash_str = None
         self.device_name = socket.gethostname()
+
+        # Called as fn(name, data) when a device's SYNC beacon appears or
+        # changes (the auto-sync daemon uses it to sync with it at once).
+        self.on_sync_peer = None
     
     @staticmethod
     def get_local_ipv4():
@@ -82,9 +86,12 @@ class DesktopDiscover(ServiceListener):
             )
 
     def stop_pairing_beacon(self):
-        if not self.pair_info and self.my_port:
-            self.pair_info = self._create_service_info(PAIR_SERVICE)
-            self.zc.register_service(self.pair_info)
+        # Withdraw the pairing announcement, exactly as stop_sync_beacon does
+        # for the sync one. When pairing was never on there is nothing to do:
+        # this must never register the pairing service (L11).
+        if self.pair_info:
+            info, self.pair_info = self.pair_info, None
+            self.zc.unregister_service(info)
 
     # ==================== SCANNING & ROUTING ====================
     def scan_for_devices(self, scan_time_seconds=5, mode="SYNC"):
@@ -131,6 +138,13 @@ class DesktopDiscover(ServiceListener):
             "ML-DSA-HASH": extracted_hash_str,
             "mode": beacon_mode
         }
+
+        listener = getattr(self, "on_sync_peer", None)
+        if listener and beacon_mode == "SYNC":
+            try:
+                listener(name, dict(self.discovered_vaults[name]))
+            except Exception:
+                pass
     
     def update_service(self, zc, type_, name):
         # Zeroconf calls this if a property changes; we just re-add it to update the dict

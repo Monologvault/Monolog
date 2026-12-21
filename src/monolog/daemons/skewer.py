@@ -10,7 +10,11 @@ class TaSkewer:
         self.orchestrator = orchestrator
         self.task_queue = queue.Queue()
         self.running = True
-        
+        # Called as fn(opcode) after each task, finished or failed. They only
+        # get told that a task ran: they must not write to the vault, and
+        # must return quickly (the auto-sync daemon just sets a flag).
+        self._listeners = []
+
         # Launch dedicated background worker thread
         self.worker_thread = threading.Thread(target=self._process_queue, name="TaSkewerWorker", daemon=True)
         self.worker_thread.start()
@@ -21,23 +25,44 @@ class TaSkewer:
             
         self.task_queue.put({"opcode": opcode, "kwargs": kwargs})
 
+    def add_listener(self, fn):
+        if fn not in self._listeners:
+            self._listeners.append(fn)
+
+    def remove_listener(self, fn):
+        if fn in self._listeners:
+            self._listeners.remove(fn)
+
+    def _notify(self, opcode: bytes):
+        for fn in list(self._listeners):
+            try:
+                fn(opcode)
+            except Exception:
+                traceback.print_exc()
+
     def stop(self):
-        """Safely drains remaining tasks and terminates the background thread."""
-        self.running = False
-        # Push a sentinel poison pill to wake up queue wait if idle
+        """Shutdown sequence: refuse new tasks, finish every task already
+        queued, then end the thread.
+
+        The poison pill goes in behind the queued tasks, and the queue is
+        first-in first-out, so the worker reaches it only after the last one
+        has run. Nothing queued is dropped, however long it takes (L6).
+        """
+        if not self.running:
+            return
+        self.running = False                     # push() refuses from here on
         self.task_queue.put(None)
-        if self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=3.0)
+        # A task that locks the vault calls stop() from this very thread; it
+        # cannot wait for itself, and the pill ends the loop after it returns.
+        if self.worker_thread.is_alive() and threading.current_thread() is not self.worker_thread:
+            self.worker_thread.join()
 
     def _process_queue(self):
-        """Main event loop executing tasks sequentially."""
-        while self.running:
-            try:
-                # 1. Try to get a task (timeout allows the loop to check self.running)
-                task = self.task_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-                
+        """Main event loop executing tasks sequentially, until the poison pill
+        that stop() queues behind the last task."""
+        while True:
+            task = self.task_queue.get()
+
             # 2. Handle the Poison Pill (Shutdown)
             if task is None:
                 self.task_queue.task_done()
@@ -55,6 +80,9 @@ class TaSkewer:
                 traceback.print_exc()
                 
             finally:
+                # Listeners run before task_done(), so anyone who sees the
+                # queue empty has already been told about its last task.
+                self._notify(task.get("opcode"))
                 # THE FIX: This executes NO MATTER WHAT, guaranteeing the CLI never freezes.
                 self.task_queue.task_done()
 

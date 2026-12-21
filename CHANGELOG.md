@@ -10,6 +10,33 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Auto-sync is near-instant.** A change now starts a sync about a second after the last one
+  (a folder import gives one sync, not one per file), instead of waiting for a cycle of 15 seconds
+  or more. A device that comes onto the network is synced at once. When nothing has changed, no
+  connection is made at all: each device compares a fresh hash of its own sync ledger with the one
+  it had at its last sync with that device. The hash never leaves the device, so this works with
+  0.1.1 to 0.1.3, which keep syncing as before. A device that fails is retried after 5 seconds,
+  then 10, 20 and so on, up to 5 minutes.
+
+### Fixed
+
+- Locking or closing a vault now finishes every vault task already queued before it locks.
+  Before, tasks still waiting in the queue when the vault locked could be dropped. New tasks are
+  refused once the lock has started.
+- Auto-sync started its background loop twice, and turning it off and on again quickly could
+  leave extra loops running. It now runs one loop, and turning it off stops it at once.
+
+### Security
+
+- **L11, fixed.** Turning Pairing Mode off now stops the device announcing on the local network
+  that it is ready to pair. Before, the announcement stayed until the vault locked, and locking a
+  vault that never had Pairing Mode on announced it briefly. Pairing requests were still refused.
+  Present since 0.1.0.
+- **L6, fixed.** Both halves of the shutdown-ordering issue (queued tasks dropped on lock,
+  auto-sync starting twice) are fixed by the two changes above.
+
 ## [0.1.3] (Alpha) — 2026-12-20
 
 Release notes: [docs/release-notes/0.1.3-alpha.md](docs/release-notes/0.1.3-alpha.md).
