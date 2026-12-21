@@ -6,7 +6,7 @@
 > MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
 >
-> This file describes **MonoLog Vault 0.1.3 (Alpha)**. The known issues of every release,
+> This file describes **MonoLog Vault 0.1.4 (Alpha)**. The known issues of every release,
 > including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
@@ -49,8 +49,8 @@ change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.3 (Alpha), the latest release | Yes |
-| 0.1.2 (Alpha) and anything older | No: please update |
+| 0.1.4 (Alpha), the latest release | Yes |
+| 0.1.3 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -73,8 +73,11 @@ change between releases.
 
 ## Known issues
 
-These are open in 0.1.3 (Alpha), as they were in 0.1.2. Every item is described in detail, with file and function names, in
-[`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
+These are open in 0.1.4 (Alpha). Two issues of 0.1.3 are fixed in 0.1.4 and no longer listed here: **L6**
+(locking could drop queued vault tasks, and auto-sync could start twice) and **L11** (turning Pairing Mode
+off did not stop the device announcing it). Both stay listed for the older versions on
+[monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
+and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
 - **Observed** means it happened in our tests.
 - **Possible** means it is present in the code but has not been exercised.
 - **Mitigated in GUI** means the desktop app works around it but the CLI does not.
@@ -127,7 +130,6 @@ These are open in 0.1.3 (Alpha), as they were in 0.1.2. Every item is described 
 | L3 | **Compromised devices are not flagged in device lists.** The CLI's device lists cannot show which devices are marked compromised. |
 | L4 | **The 4-digit PIN adds almost no strength.** Real protection comes from the master password. |
 | L5 | **Secrets in memory are wiped only on a best-effort basis.** MonoLog zeroes the copies it owns, but not every copy is reachable. See [Python memory limitations](#python-memory-limitations). |
-| L6 | **Shutdown ordering.** The background writer does not drain its queue when it stops, and the auto-sync daemon can start twice. |
 | L7 | **The lock file is emptied before the lock is taken.** |
 | L8 | **Library versions are not checked.** The versions of liboqs on the two paired devices are not compared. |
 | L9 | **The CLI shows passwords as you type them.** It reads the master password and PIN with `input()`, so they appear on screen and stay in the terminal's scrollback. The desktop app hides them. |
@@ -137,7 +139,7 @@ These are open in 0.1.3 (Alpha), as they were in 0.1.2. Every item is described 
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.3). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.4). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
 | D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
 | D3 | **The bundled liboqs is built locally and cannot yet be traced to its exact source.** The 0.1.0 build ships a liboqs that reports version 0.15.0, but the source checkout on the build machine was at 0.14.0. Release builds should compile liboqs from a pinned, verified tag. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |

@@ -10,6 +10,10 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.4] (Alpha) — 2026-12-21
+
+Release notes: [docs/release-notes/0.1.4-alpha.md](docs/release-notes/0.1.4-alpha.md).
+
 ### Changed
 
 - **Auto-sync is near-instant.** A change now starts a sync about a second after the last one
@@ -207,7 +211,8 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/Monologvault/monolog/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Monologvault/monolog/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Monologvault/monolog/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Monologvault/monolog/releases/tag/v0.1.1
