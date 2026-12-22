@@ -1,6 +1,6 @@
 # MonoLog Vault (Alpha) — Terms and Conditions
 
-For MonoLog Vault 0.1.1 (Alpha) · 17 December 2026
+For MonoLog Vault 0.1.4 (Alpha) · 22 December 2026
 
 These terms apply to the MonoLog Vault alpha release builds (the "alpha release"). They
 cover the installer, the app and the command-line tool. Read them before you install. **By

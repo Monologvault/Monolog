@@ -261,7 +261,21 @@ def checksums(paths) -> str:
     return out
 
 
+def check_release_terms():
+    """The installer's "I accept" page shows RELEASE_TERMS.md. Its header names the version it
+    is for ("For MonoLog Vault 0.1.4 (Alpha) · 22 December 2026"), so a release must not ship
+    with an older version's terms: update that line, and the terms if needed, first."""
+    with open(os.path.join(ROOT, "RELEASE_TERMS.md"), encoding="utf-8") as f:
+        header = next((line.strip() for line in f if line.startswith("For MonoLog Vault ")), "")
+    if not header.startswith(f"For MonoLog Vault {VERSION_LABEL} "):
+        found = header or "it has no 'For MonoLog Vault' line"
+        sys.exit(f"RELEASE_TERMS.md is for another version ({found}).\n"
+                 f"Update it to 'For MonoLog Vault {VERSION_LABEL} · <release date>' (and the terms, if they "
+                 f"changed) before building {VERSION_LABEL}.")
+
+
 def main():
+    check_release_terms()
     want_installer = TAG == "windows" and "--no-installer" not in sys.argv[1:]
     liboqs = find_liboqs()
     icon = make_icon()
