@@ -10,7 +10,7 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
-## [0.1.4] (Alpha) — 2026-12-21
+## [0.1.4] (Alpha) — 2026-12-22
 
 Release notes: [docs/release-notes/0.1.4-alpha.md](docs/release-notes/0.1.4-alpha.md).
 

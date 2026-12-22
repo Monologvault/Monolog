@@ -141,7 +141,7 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 |---|---|
 | D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.4). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
 | D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
-| D3 | **The bundled liboqs is built locally and cannot yet be traced to its exact source.** The 0.1.0 build ships a liboqs that reports version 0.15.0, but the source checkout on the build machine was at 0.14.0. Release builds should compile liboqs from a pinned, verified tag. |
+| D3 | **The bundled liboqs is built locally, not in a public build pipeline.** Every release so far ships an `oqs.dll` built from the official liboqs 0.15.0 source (tag 0.15.0, commit 97f6b86b). The copy of the source on the build machine was at 0.14.0 for a while, which made the DLL's origin look unclear; it was checked and corrected for 0.1.4. Until releases are built in CI against a pinned liboqs, you have to trust the build machine. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |
 
 ### Already in git history
