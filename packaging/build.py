@@ -19,6 +19,9 @@ Needs: requirements-dev.txt in the venv, and a working liboqs (the same one
 `import oqs` uses on this machine; it is copied into the app). The Windows
 installer also needs Inno Setup 6 (winget install JRSoftware.InnoSetup);
 without it the build stops after the zip. --no-installer skips that step.
+
+A full build also copies its downloads to the website's repository, if that sits
+next to this one (or at MONOLOG_SITE): see copy_to_site(). --no-site skips it.
 """
 import os
 import platform
@@ -43,6 +46,9 @@ TAG = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}[platform.syste
 # MONOLOG_DIST overrides the output folder (e.g. while dist/ is in use by a running copy).
 DIST = os.environ.get("MONOLOG_DIST") or os.path.join(ROOT, "dist", TAG)
 WORK = os.path.join(ROOT, "build", "pyinstaller", TAG)
+# The website's repository, next to this one unless MONOLOG_SITE says otherwise. A full build
+# puts its downloads in <site>/downloads/<version>/ when the folder exists (--no-site: never).
+SITE = os.environ.get("MONOLOG_SITE") or os.path.join(os.path.dirname(ROOT), "monologvault-site")
 
 
 def find_liboqs() -> str:
@@ -261,6 +267,38 @@ def checksums(paths) -> str:
     return out
 
 
+def copy_to_site(paths, sums: str, site: str = None) -> list:
+    """Copy the downloads and SHA256SUMS.txt to <site>/downloads/<version>/. Returns what was copied.
+
+    Once the version is in the site's releases.json, people may have downloaded it and checked it
+    against its checksums, and a rebuild never gives identical files. So a published file is never
+    replaced; only a file the version did not have yet (another system's build) is added.
+    """
+    import json
+    site = site or SITE
+    releases = os.path.join(site, "source", "releases.json")
+    if not os.path.isfile(releases):
+        print(f"[build] website: no repository at {site}; nothing copied")
+        return []
+    with open(releases, encoding="utf-8") as f:
+        published = any(r.get("version") == VERSION for r in json.load(f).get("releases", []))
+    folder = os.path.join(site, "downloads", VERSION)
+    os.makedirs(folder, exist_ok=True)
+    copied = []
+    for path in [*paths, sums]:
+        dest = os.path.join(folder, os.path.basename(path))
+        if published and os.path.exists(dest):
+            print(f"[build] website: {VERSION} is already published; kept its {os.path.basename(path)}")
+            continue
+        shutil.copy2(path, dest)
+        copied.append(dest)
+    if copied:
+        print(f"[build] website: copied {len(copied)} file(s) to {folder}")
+    if not published:
+        print(f"[build] website: next, add {VERSION} to source/releases.json (HOW-TO-UPDATE.md, section 5)")
+    return copied
+
+
 def check_release_terms():
     """The installer's "I accept" page shows RELEASE_TERMS.md. Its header names the version it
     is for ("For MonoLog Vault 0.1.4 (Alpha) · 22 December 2026"), so a release must not ship
@@ -308,7 +346,11 @@ def main():
     if want_installer:
         downloads.append(windows_installer(icon))
         print(f"[build] installer: {downloads[-1]}")
-    print(f"[build] checksums: {checksums(downloads)}")
+    sums = checksums(downloads)
+    print(f"[build] checksums: {sums}")
+    # A Windows build without its installer is a test build, not a release.
+    if "--no-site" not in sys.argv[1:] and (want_installer or TAG != "windows"):
+        copy_to_site(downloads, sums)
 
 
 if __name__ == "__main__":
