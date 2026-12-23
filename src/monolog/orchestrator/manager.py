@@ -55,6 +55,7 @@ class VaultManager:
             raise FileExistsError("File already exists!")
         #==================================   
         salt = os.urandom(16)
+        self.salt = salt                      # CHANGE_PASS reads it, as after unlock_hash()
         kdf = MfaKdf(existing_salt = salt)
         self._set_keys(kdf.derive(master_pass, weak_pass), os.urandom(32))
         dek_aesgcm = AesGcm(self.kek_hash)
@@ -148,6 +149,10 @@ class VaultManager:
         the last consistent map, and every committed mutation ends in a
         sync_map_to_disc(), so re-reading it discards exactly the uncommitted
         work and nothing else.
+
+        If the read fails, hashmap and vaultdb stay None. lock_vault() then
+        has no map to write, so it cannot replace the vault's real map with
+        an empty one.
         """
         local_aesgcm = AesGcm(self.dek)
         iv_identifier, identifier_ct = self.vaultio.read_pointer()
@@ -162,15 +167,18 @@ class VaultManager:
                 pass
         if getattr(self, 'hashmap', None) is not None:
             self.hashmap.destroy()
+        self.hashmap = None
+        self.vaultdb = None
 
-        self.hashmap = VaultMap()
-        self.vaultdb = VaultDatabase()
+        hashmap = VaultMap()
+        vaultdb = VaultDatabase()
         if L != 0:
             map_cipher = self.vaultio.read_map(P, L)
             map_iv, map_cipher = map_cipher[:12], map_cipher[12:]
             map_pt = local_aesgcm.decrypt_cipherstream(map_iv, map_cipher)
-            self.vaultdb.db_map_sync(self.hashmap.stitch(map_pt))
+            vaultdb.db_map_sync(hashmap.stitch(map_pt))
             del map_pt
+        self.hashmap, self.vaultdb = hashmap, vaultdb
 
     def lock_vault(self):
         with self.io_lock:  
@@ -204,6 +212,40 @@ class VaultManager:
                 wipe(self.dek)
                 unlock_memory(self.dek)
                 del self.dek
+
+    def release_without_saving(self):
+        """Undoes a failed open, or a cancelled clone, and writes nothing to the vault.
+
+        lock_vault() is for a vault that opened: it saves the map first. This
+        only drops the in-memory state, wipes the keys and gives back the OS
+        lock. Call it before the vault's services start. Safe to call twice.
+        """
+        with self.io_lock:
+            for name, close in (("hashmap", "destroy"), ("vaultdb", "close_connection"), ("ledger", "close")):
+                obj = getattr(self, name, None)
+                setattr(self, name, None)
+                if obj is not None:
+                    try:
+                        getattr(obj, close)()
+                    except Exception:
+                        pass
+            for name in ("kek_hash", "dek"):
+                key = getattr(self, name, None)
+                setattr(self, name, None)
+                if key:
+                    wipe(key)
+                    unlock_memory(key)
+            handle = getattr(self, "os_lock_handle", None)
+            if handle is not None and not handle.closed:
+                try:
+                    portalocker.unlock(handle)
+                except Exception:
+                    pass
+                handle.close()
+                try:
+                    os.remove(self.lock_filepath)
+                except OSError:
+                    pass
 
     # Category 2 : Data Modification (Ingest, Rename, Delete)
 

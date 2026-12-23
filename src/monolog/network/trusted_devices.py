@@ -5,6 +5,7 @@ import time
 class TrustedDevicesDatabase:
     def __init__(self, storage_dir: str):
         self.db_path = os.path.join(storage_dir, "known_devices.db")
+        self.create_db()          # whoever opens the database can use it at once
 
     def create_db(self):
         with sqlite3.connect(self.db_path) as conn:

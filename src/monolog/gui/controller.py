@@ -16,9 +16,6 @@ Adapters (the only places the desktop app departs from a straight CLI call):
                       listener, so no tqdm bar and no input() fallback.
   shutdown_vault()    drains the skewer queue before cli.stop_vault_services(),
                       because TaSkewer.stop() exits without draining.
-  release_failed()    undoes a failed unlock or a cancelled clone without
-                      lock_vault(), which would write the (possibly empty)
-                      in-memory map back to the vault.
   plan_ingest() / run_ingest()       the CLI's single-file ingest and
                       ingest_folder(), split so the overwrite / keep-both
                       question is a dialog between the halves.
@@ -36,7 +33,6 @@ import sys
 import time
 import traceback
 
-import portalocker
 from PySide6.QtCore import QEvent, QMimeData, QObject, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog
@@ -398,47 +394,6 @@ def retire_backups(path: str, used: list):
 # ---------------------------------------------------------------------------
 # Backend operations (run on pool threads; `report` sends progress to the UI)
 # ---------------------------------------------------------------------------
-def release_failed(manager):
-    """Undo a failed open or a cancelled clone WITHOUT lock_vault().
-
-    lock_vault() calls sync_map_to_disc(). boot_vault() creates an empty
-    VaultMap before it decrypts the map on disk, so if anything after that
-    fails, lock_vault() would overwrite the vault's real map with an empty
-    one. This drops the in-memory state, zeroes the keys and gives back the
-    OS lock, and writes nothing."""
-    with manager.io_lock:
-        for name in ("hashmap", "vaultdb", "ledger"):
-            obj = getattr(manager, name, None)
-            if obj is None:
-                continue
-            try:
-                if name == "hashmap":
-                    obj.destroy()
-                elif name == "vaultdb":
-                    obj.close_connection()
-                else:
-                    obj.close()
-            except Exception:
-                pass
-            setattr(manager, name, None)
-        for name in ("kek_hash", "dek"):
-            key = getattr(manager, name, None)
-            if key:
-                key[:] = b"\x00" * len(key)
-            setattr(manager, name, None)
-        handle = getattr(manager, "os_lock_handle", None)
-        if handle is not None and not handle.closed:
-            try:
-                portalocker.unlock(handle)
-            except Exception:
-                pass
-            handle.close()
-            try:
-                os.remove(manager.lock_filepath)
-            except OSError:
-                pass
-
-
 def boot_services(manager, bridge: UiCallbackBridge) -> str:
     """cli.start_vault_services(), with the GUI progress tracker and the
     NetworkWorker callbacks installed before the listener starts."""
@@ -489,7 +444,7 @@ def unlock_vault(path, master, weak, bridge, report=None):
             retire_backups(path, used)
             manager.gui_rescued = used
     except Exception:
-        release_failed(manager)
+        manager.release_without_saving()
         raise
     return manager, boot_services(manager, bridge)
 
@@ -501,11 +456,8 @@ def create_vault(path, master, weak, bridge, report=None):
     manager = VaultManager(path)
     try:
         manager.create_new_vault(master, weak)
-        # create_new_vault() never sets manager.salt (unlock_hash() does), and
-        # CHANGE_PASS reads it. Read it back from the header: no write.
-        manager.salt = manager.vaultio.read_header()[4]
     except Exception:
-        release_failed(manager)
+        manager.release_without_saving()
         raise
     return manager, boot_services(manager, bridge)
 
@@ -936,12 +888,8 @@ def prepare_clone(path, bridge, report=None):
     try:
         worker = NetworkWorker(vault_manager=temp_manager, port=65431 + node_id)
     except Exception:
-        release_failed(temp_manager)
+        temp_manager.release_without_saving()
         raise
-    # The clone worker is never start()ed, and start() is what creates the
-    # trusted-devices table. On a fresh machine the clone could then not record
-    # the source device as trusted (add_trusted_device fails: no such table).
-    worker.peers.create_db()
     bridge.install(worker)
     return temp_manager, worker
 
@@ -960,7 +908,7 @@ def cancel_clone(temp_manager, worker, report=None):
         except Exception:
             pass
     if temp_manager is not None:
-        release_failed(temp_manager)
+        temp_manager.release_without_saving()
 
 
 # ---------------------------------------------------------------------------

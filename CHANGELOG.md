@@ -10,6 +10,18 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+### Fixed
+
+- If reading the vault's map from disk failed, locking the vault afterwards could save an empty map
+  over the real one. A map that could not be read is now never written back.
+- In the CLI, changing the password right after creating a vault failed.
+- In the CLI, a device cloned from on a new computer was not remembered as trusted.
+
+### Changed
+
+- The three fixes above are in the backend modules that own the data. The desktop app had its own
+  workarounds for them, which are removed.
+
 ## [0.1.5] (Alpha) — 2026-12-23
 
 Release notes: [docs/release-notes/0.1.5-alpha.md](docs/release-notes/0.1.5-alpha.md).

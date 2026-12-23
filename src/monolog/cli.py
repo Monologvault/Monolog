@@ -806,6 +806,9 @@ def run_cli():
                     input("\n[+] Vault created and unlocked. Press Enter.")
                 except Exception as e:
                     print(f"\n[!] Error: {e}")
+                    if manager is not None:
+                        stop_vault_services(manager)
+                        manager.release_without_saving()
                     manager = None
                     time.sleep(2)
 
@@ -838,6 +841,9 @@ def run_cli():
                     input("\n[+] Vault unlocked. Press Enter.")
                 except Exception as e:
                     print(f"\n[!] Error unlocking vault: {e}")
+                    if manager is not None:
+                        stop_vault_services(manager)
+                        manager.release_without_saving()
                     manager = None
                     time.sleep(2)
 
@@ -874,6 +880,7 @@ def run_cli():
                         input("\n[+] Vault cloned and unlocked. Press Enter.")
                     else:
                         worker.stop()
+                        temp_manager.release_without_saving()
                         input("\n[-] Clone session ended without importing a vault. Press Enter.")
                 except Exception as e:
                     worker.stop()
@@ -1066,7 +1073,6 @@ def run_cli():
 
                 try:
                     worker = manager.worker
-                    worker.peers.create_db()
                     old_vault_id = worker.vault_id
                     paired_peers = worker.peers.get_vault_peers(old_vault_id)
 
