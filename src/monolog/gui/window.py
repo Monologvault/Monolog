@@ -586,7 +586,12 @@ class Ribbon(QFrame):
     def _group(self, gid: str, caption: str, buttons, trailing: bool = False, **kwargs):
         """buttons: [(id, widget)]. Returns the RibbonGroup."""
         group = RibbonGroup(caption, [w for _, w in buttons], **kwargs)
-        self._groups[gid] = (group, VSep(), dict(buttons), trailing)
+        sep = VSep()
+        # Before apply_layout makes them visible: a visible widget with no
+        # parent opens as its own window, which flashed by at every launch.
+        group.setParent(self)
+        sep.setParent(self)
+        self._groups[gid] = (group, sep, dict(buttons), trailing)
         self._order.append(gid)
         return group
 

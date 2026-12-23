@@ -109,9 +109,9 @@ class SheetDialog(QDialog):
         self.title = Label(title, "dialogTitleDanger" if danger else "dialogTitle", wrap=True)
         lay.addWidget(self.title)
         self.subtitle = Label(subtitle, "dialogSubtitle", wrap=True)
-        self.subtitle.setVisible(bool(subtitle))
         lay.addSpacing(7)
         lay.addWidget(self.subtitle)
+        self.subtitle.setVisible(bool(subtitle))   # after it has a parent, or it opens as a window
         lay.addSpacing(24)
 
         self.body = QVBoxLayout()

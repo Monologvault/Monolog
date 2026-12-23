@@ -165,9 +165,9 @@ class NetworkWorker:
         #desktop os's
         try:
             if system == "Windows":
-                cmd = 'powershell "Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object -ExpandProperty Name"'
-                result = subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL)
-                device_type = result.decode('utf-8').strip()
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+                    device_type = str(winreg.QueryValueEx(key, "SystemProductName")[0]).strip() or device_type
                 
             elif system == "Darwin": 
                 result = subprocess.check_output(["sysctl", "-n", "hw.model"], stderr=subprocess.DEVNULL)

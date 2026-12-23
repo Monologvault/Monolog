@@ -87,10 +87,10 @@ class CardRow(QFrame):
         self.title = Label(title, "rowTitleDanger" if danger else "rowTitle")
         self.sub = Label(sub, "rowSub", wrap=True)
         self.sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.sub.setVisible(bool(sub))
         text.addWidget(self.title)
         text.addWidget(self.sub)
         lay.addLayout(text, 1)
+        self.sub.setVisible(bool(sub))        # after it has a parent, or it opens as a window
         self.widgets = list(widgets)
         for w in self.widgets:
             lay.addWidget(w, 0, Qt.AlignVCenter)

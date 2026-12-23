@@ -1,4 +1,12 @@
-from oqs.oqs import Signature, KeyEncapsulation
+import platform
+import sys
+
+if sys.platform == "win32" and hasattr(platform, "_syscmd_ver"):
+    # platform.system() (liboqs-python calls it on import) otherwise runs
+    # "cmd /c ver" at every launch. Without it, platform asks Windows directly.
+    platform._syscmd_ver = lambda system="", release="", version="", *_a, **_k: (system, release, version)
+
+from oqs.oqs import Signature, KeyEncapsulation  # noqa: E402
 
 class MLDSA:
     def __init__(self, secret_key: bytes = None, public_key: bytes = None):
