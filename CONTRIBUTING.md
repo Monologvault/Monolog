@@ -4,14 +4,13 @@ Thank you for your interest in MonoLog Vault.
 
 ## We are not accepting pull requests yet
 
-MonoLog Vault is free software under the GNU AGPL-3.0-or-later. Before outside code can be
-accepted, each contributor will sign a Contributor License Agreement (CLA). You keep the copyright
-in your contribution; the CLA lets the project offer the combined code under the AGPL and, where
-the AGPL does not fit someone's needs, under a separate license as well. The CLA is not set up yet,
-so **pull requests will be closed without review for now**. This is not a judgement of your work.
+MonoLog Vault is free software under the GNU AGPL-3.0-or-later, and contributions will be accepted
+under the same license. You keep the copyright in your contribution. Each commit will need a
+`Signed-off-by` line under the [Developer Certificate of Origin](https://developercertificate.org/),
+which says you have the right to submit it. That process is not set up yet, so **pull requests
+will be closed without review for now**. This is not a judgement of your work.
 
-When the CLA is ready, this file will describe it and how to sign it (through a bot on the pull
-request) before any pull request is accepted.
+When it is ready, this file will describe how to sign off your commits.
 
 ## How you can help today
 

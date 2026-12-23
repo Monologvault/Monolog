@@ -1,6 +1,6 @@
 # MonoLog Vault (Alpha) — Terms and Conditions
 
-For MonoLog Vault 0.1.4 (Alpha) · 22 December 2026
+For MonoLog Vault 0.1.5 (Alpha) · 23 December 2026
 
 These terms apply to the MonoLog Vault alpha release builds (the "alpha release"). They
 cover the installer, the app and the command-line tool. Read them before you install. **By
@@ -107,6 +107,6 @@ to that version.
 
 ## 10. Contact
 
-- **Licensing:** licensing@monologvault.org
 - **Security:** security@monologvault.org (see `SECURITY.md`)
+- **Everything else:** admin@monologvault.org
 - **Website:** https://monologvault.org

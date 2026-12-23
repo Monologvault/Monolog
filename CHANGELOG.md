@@ -10,6 +10,27 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.5] (Alpha) — 2026-12-23
+
+Release notes: [docs/release-notes/0.1.5-alpha.md](docs/release-notes/0.1.5-alpha.md).
+
+### Removed
+
+- The offer of a separate (commercial) license. MonoLog Vault is available only under the GNU
+  AGPL-3.0-or-later, and licensing@monologvault.org is no longer used.
+- The planned Contributor License Agreement. Contributions will use a Developer Certificate of
+  Origin sign-off instead.
+
+### Fixed
+
+- Many small windows no longer flash by while the app starts, or when some dialogs open. Parts of
+  the main window were shown before they were placed inside it (0.1.3 and 0.1.4).
+- On Windows, the app no longer starts a hidden command prompt at launch or PowerShell when a
+  vault is unlocked. It reads the Windows version and the device model directly.
+- `docs/SECURITY_REVIEW.md` and `SECURITY.md` gave the wrong date and releases for the D3 liboqs
+  check: it was done on 20 December 2026, and 0.1.3 was the first release built from the verified
+  liboqs 0.15.0 tag.
+
 ## [0.1.4] (Alpha) — 2026-12-22
 
 Release notes: [docs/release-notes/0.1.4-alpha.md](docs/release-notes/0.1.4-alpha.md).
@@ -211,7 +232,8 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/Monologvault/monolog/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Monologvault/monolog/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Monologvault/monolog/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Monologvault/monolog/releases/tag/v0.1.2

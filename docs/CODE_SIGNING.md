@@ -17,7 +17,7 @@ conditions are at <https://signpath.org/terms>; the application form is at
 
 | Condition | Status |
 |---|---|
-| OSI-approved license, **without commercial dual-licensing**, for all components | **Open.** The code is AGPL-3.0-or-later, but `NOTICE.md` and the website's License page still offer other licensing through licensing@monologvault.org. That offer has to go before applying. A CLA (see `CONTRIBUTING.md`) is what makes dual-licensing possible, so the Developer Certificate of Origin fits better. |
+| OSI-approved license, **without commercial dual-licensing**, for all components | Done in 0.1.5. The code is AGPL-3.0-or-later only. The offer of other licensing and the planned CLA were removed; contributions will use the Developer Certificate of Origin (see `CONTRIBUTING.md`). |
 | No proprietary components | Done. Every bundled component is open source (`THIRD_PARTY_NOTICES.md`). |
 | Actively maintained, and already released in the form to be signed | **Open.** Publish 0.1.1 (Alpha) as a GitHub Release first. |
 | Functionality described on the download page | Done (monologvault.org/downloads/windows/). |

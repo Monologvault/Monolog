@@ -6,7 +6,7 @@
 > MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
 >
-> This file describes **MonoLog Vault 0.1.4 (Alpha)**. The known issues of every release,
+> This file describes **MonoLog Vault 0.1.5 (Alpha)**. The known issues of every release,
 > including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
@@ -49,8 +49,8 @@ change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.4 (Alpha), the latest release | Yes |
-| 0.1.3 (Alpha) and anything older | No: please update |
+| 0.1.5 (Alpha), the latest release | Yes |
+| 0.1.4 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -73,7 +73,7 @@ change between releases.
 
 ## Known issues
 
-These are open in 0.1.4 (Alpha). Two issues of 0.1.3 are fixed in 0.1.4 and no longer listed here: **L6**
+These are open in 0.1.5 (Alpha), as they were in 0.1.4. Two issues of 0.1.3 were fixed in 0.1.4 and are no longer listed here: **L6**
 (locking could drop queued vault tasks, and auto-sync could start twice) and **L11** (turning Pairing Mode
 off did not stop the device announcing it). Both stay listed for the older versions on
 [monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
@@ -139,9 +139,9 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.4). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.5). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
 | D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
-| D3 | **The bundled liboqs is built locally, not in a public build pipeline.** Every release so far ships an `oqs.dll` built from the official liboqs 0.15.0 source (tag 0.15.0, commit 97f6b86b). The copy of the source on the build machine was at 0.14.0 for a while, which made the DLL's origin look unclear; it was checked and corrected for 0.1.4. Until releases are built in CI against a pinned liboqs, you have to trust the build machine. |
+| D3 | **The bundled liboqs is built locally, not in a public build pipeline.** Every release so far ships an `oqs.dll` built from the official liboqs 0.15.0 source (tag 0.15.0, commit 97f6b86b). The copy of the source on the build machine was at 0.14.0 for a while, which made the DLL's origin look unclear; it was checked and corrected for 0.1.3. Until releases are built in CI against a pinned liboqs, you have to trust the build machine. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |
 
 ### Already in git history

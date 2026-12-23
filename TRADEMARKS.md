@@ -22,4 +22,4 @@ which builds this project publishes and supports.
 
 ## Contact
 
-licensing@monologvault.org
+admin@monologvault.org

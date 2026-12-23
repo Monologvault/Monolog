@@ -40,11 +40,6 @@ governs.
 | 0.1.0 (Alpha), 13 December 2026 | PolyForm Noncommercial License 1.0.0, kept in [`LICENSES/PolyForm-Noncommercial-1.0.0.md`](LICENSES/PolyForm-Noncommercial-1.0.0.md) |
 | 0.1.1 (Alpha), 17 December 2026, and later | GNU AGPL-3.0-or-later |
 
-## Other licensing
-
-If the AGPL does not fit how you want to use MonoLog Vault, for example inside a closed-source
-product, write to **licensing@monologvault.org** to discuss a separate license.
-
 ## Name and logo
 
 The license covers the code. It does not give permission to use the MonoLog Vault name or logo:
@@ -58,6 +53,6 @@ and others). Each one keeps its own license, listed in
 
 ## Contact
 
-- **Licensing:** licensing@monologvault.org
 - **Security:** security@monologvault.org (see [`SECURITY.md`](SECURITY.md))
+- **Everything else:** admin@monologvault.org
 - **Website:** https://monologvault.org
