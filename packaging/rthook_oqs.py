@@ -8,7 +8,14 @@ PATH before that folder, so the bundled bin/ goes first on PATH too: otherwise
 a different oqs.dll elsewhere on PATH would win.
 """
 import os
+import platform
 import sys
+
+if sys.platform == "win32" and hasattr(platform, "_syscmd_ver"):
+    # As in monolog/crypto_core/pqc.py, but here too: in a packaged app, code that
+    # runs before MonoLog's own already asks platform for the Windows version, and
+    # Python would start "cmd /c ver" to answer.
+    platform._syscmd_ver = lambda system="", release="", version="", *_a, **_k: (system, release, version)
 
 _bundle = getattr(sys, "_MEIPASS", None)
 if _bundle:

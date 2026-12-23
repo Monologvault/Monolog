@@ -48,3 +48,13 @@ def test_startup_shows_one_window_and_starts_no_process(tmp_path):
     out = subprocess.run([sys.executable, "-c", SCRIPT], env=env, capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=90)
     assert "CLEAN" in out.stdout, out.stdout + out.stderr
+
+
+def test_packaged_app_asks_for_the_windows_version_without_a_process():
+    """The runtime hook runs first in a packaged app, before anything calls platform."""
+    hook = os.path.join(os.path.dirname(SRC), "packaging", "rthook_oqs.py")
+    code = ("import runpy, subprocess, sys; spawned = []\n"
+            "sys.addaudithook(lambda ev, a: spawned.append(ev) if ev == 'subprocess.Popen' else None)\n"
+            "runpy.run_path(sys.argv[1])\n"
+            "import platform; assert platform.system() and platform.version(); assert spawned == [], spawned\n")
+    subprocess.run([sys.executable, "-c", code, hook], check=True, timeout=60)
