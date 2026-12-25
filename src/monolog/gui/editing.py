@@ -36,14 +36,10 @@ def _wait_past(v_ts):
         time.sleep(delay)
 
 
-def _push(manager, opcode, **kwargs):
-    manager.skewer.push(opcode, **kwargs)
-    manager.skewer.task_queue.join()
-
-
 def run_moves(manager, moves, report=None):
-    """moves: [(uuid, target_path)]. Returns [(uuid, old_path, new_path)] for the files moved."""
-    done = []
+    """moves: [(uuid, target_path)]. Returns ([(uuid, old_path, new_path)] for the
+    files moved, [exception] for those that failed)."""
+    done, errors = [], []
     for uuid, target in moves:
         v_ts = _active(manager).get(uuid)
         if v_ts is None:
@@ -52,23 +48,25 @@ def run_moves(manager, moves, report=None):
         if old is None or old == target:
             continue
         _wait_past(v_ts)
-        _push(manager, LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=target)
-        new_ts = _active(manager).get(uuid)
-        if new_ts is not None and new_ts != v_ts:
-            done.append((uuid, old, _path_of(manager, uuid, new_ts)))
-    return done
+        task = manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=target)
+        if task.exception():
+            errors.append(task.exception())
+        else:
+            done.append((uuid, old, task.result()))
+    return done, errors
 
 
 def run_copies(manager, copies, report=None):
-    """copies: [(source uuid, target_path)]. Returns [(source uuid, target, new uuid)]."""
-    done = []
+    """copies: [(source uuid, target_path)]. Returns ([(source uuid, target, new uuid)],
+    [exception] for the copies that failed)."""
+    done, errors = [], []
     for src, target in copies:
-        before = _active(manager)
-        v_ts = before.get(src)
+        v_ts = _active(manager).get(src)
         if v_ts is None:
             continue
-        _push(manager, LocalOpcodes.LOCAL_COPY, uuid=src, active_v_ts=v_ts, new_virtual_path=target)
-        new = [u for u in _active(manager) if u not in before]
-        if new:
-            done.append((src, target, new[0]))
-    return done
+        task = manager.skewer.push(LocalOpcodes.LOCAL_COPY, uuid=src, active_v_ts=v_ts, new_virtual_path=target)
+        if task.exception():
+            errors.append(task.exception())
+        else:
+            done.append((src, target, task.result()))
+    return done, errors

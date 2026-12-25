@@ -16,11 +16,18 @@ version written without "(Alpha)" will mean a stable release.
   over the real one. A map that could not be read is now never written back.
 - In the CLI, changing the password right after creating a vault failed.
 - In the CLI, a device cloned from on a new computer was not remembered as trusted.
+- The CLI no longer reports success when an operation failed: for example, it said the password was
+  changed after a wrong current password, or that a file was added, renamed or restored when it was not.
+- The desktop app now says when a folder could not be added, a file could not be moved or copied, or
+  an edited file could not be saved. Before, these failures were only printed to the console.
 
 ### Changed
 
-- The three fixes above are in the backend modules that own the data. The desktop app had its own
-  workarounds for them, which are removed.
+- These fixes are in the backend modules that own the data. The desktop app had its own workarounds
+  for them, which are removed.
+- The vault's task queue reports how each task ended to whoever queued it. Error messages in the app
+  now give the reason instead of pointing to the console.
+- Changing the password in the desktop app is faster: it derives two keys instead of three.
 
 ## [0.1.5] (Alpha) — 2026-12-23
 

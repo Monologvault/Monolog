@@ -1,3 +1,4 @@
+import hmac
 import os
 import struct
 import concurrent.futures
@@ -29,8 +30,8 @@ class VaultDynamicManager:
             kdf = MfaKdf(existing_salt=self.orchestrator.salt)
             old_kek = kdf.derive(old_mp, old_wp)
             
-            if bytearray(old_kek) != self.orchestrator.kek_hash:
-                raise ValueError("Authentication failed. Invalid current password.")
+            if not hmac.compare_digest(bytes(old_kek), bytes(self.orchestrator.kek_hash)):
+                raise PermissionError("The current master password or PIN is wrong.")
                 
             #generate new salt and derive the new kek
             new_salt = os.urandom(16)
@@ -176,7 +177,7 @@ class VaultDynamicManager:
             old_kek[:] = kdf.derive(master_password, weak_password)
             
             if old_kek != self.orchestrator.kek_hash:
-                raise ValueError("Authentication failed. Cannot rotate DEK.")
+                raise PermissionError("The master password or PIN is wrong.")
             #================================== 
             kek_aes = AesGcm(old_kek)
             dek_iv, dek_cipher = self.vaultio.read_lockbox()

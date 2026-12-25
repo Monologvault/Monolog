@@ -642,14 +642,15 @@ class VaultManager:
             # (VaultDatabase.rename_file refuses it before writing anything).
             # A peer's rename (override_v_ts) is applied as sent, so that both
             # devices keep the same path.
-            self.vaultdb.rename_file(uuid, v_ts, new_v_ts, new_virtual_path,
-                                     keep_extension=not override_v_ts)
+            final_path = self.vaultdb.rename_file(uuid, v_ts, new_v_ts, new_virtual_path,
+                                                  keep_extension=not override_v_ts)
             
             chunks = self.hashmap.get_meta(uuid, v_ts)
             self.hashmap.add_file(uuid, new_v_ts, chunks)
             
             self.ledger.append_event(uuid, new_v_ts, self.ledger.ACTION_RENAME)              
             self.sync_map_to_disc()
+            return final_path                        # with a ' (1)' suffix if the name was taken
 
     def ingest_network_payload(self, tmp_filepath: str, virtual_filepath: str, uuid: bytes, remote_v_ts: int, local_v_ts: int, incoming_hashmap: list, created_at: int = None):
         try:
@@ -1019,8 +1020,7 @@ class VaultManager:
     def reingest_edit(self, ghost_filepath: str, original_hash: bytes, original_mtime: float, original_size: int, uuid: bytes, active_v_ts: int, ghost_io):
         try:
             if not os.path.exists(ghost_filepath):
-                print(f"\n[-] Ghost Edit Failed: Temp file not found at {ghost_filepath}")
-                return False
+                raise FileNotFoundError(f"The edited copy is gone, so nothing was saved: {ghost_filepath}")
 
             current_size = os.path.getsize(ghost_filepath)
             current_mtime = os.path.getmtime(ghost_filepath)
@@ -1072,7 +1072,10 @@ class VaultManager:
         """Copy and Paste inside the vault (LOCAL_COPY). The copy is a new file
         with its own UUID; a taken name gets a ' (1)' suffix. Returns the new UUID."""
         with self.io_lock:
-            return self._duplicate_file(uuid, active_v_ts, new_virtual_path)
+            new_uuid = self._duplicate_file(uuid, active_v_ts, new_virtual_path)
+            if new_uuid is None:
+                raise FileNotFoundError("The file to copy is no longer in the vault")
+            return new_uuid
 
     def _duplicate_file(self, uuid: bytes, active_v_ts: int, target_path: str):
         """Shared by fork_conflicted_copy and copy_file; the caller holds io_lock.

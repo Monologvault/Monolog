@@ -31,7 +31,7 @@ paths.enter_data_root()
 import time
 import traceback
 from monolog.orchestrator import VaultManager
-from monolog.daemons import TaSkewer
+from monolog.daemons import TaSkewer, errors_of
 from monolog.network.network_worker import NetworkWorker
 from monolog.daemons import AutoSyncDaemon
 from monolog.system import LocalOpcodes, TransferProgress
@@ -347,7 +347,7 @@ def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
 
     input("\n[!] Save your edits in the editor, close it, and press Enter here...")
 
-    manager.skewer.push(
+    task = manager.skewer.push(
         LocalOpcodes.LOCAL_EDIT,
         ghost_filepath=ghost_path,
         original_hash=original_hash,
@@ -357,7 +357,7 @@ def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
         active_v_ts=v_ts,
         ghost_io=ghost_io
     )
-    manager.skewer.task_queue.join()
+    return task.result()                 # True if a new version was saved
 
 
 def fits_path_limit(path: str) -> bool:
@@ -376,9 +376,8 @@ def delete_entries(manager, entries: list):
         print(f"   ... and {len(entries) - 10} more")
     if input("Delete? (y/n): ").strip().lower() != 'y':
         return
-    for uuid, v_ts, _path in entries:
-        manager.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts)
-    manager.skewer.task_queue.join()
+    errors_of([manager.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts)
+               for uuid, v_ts, _path in entries])
     still = {u for u, _ in manager.vaultdb.get_active_files()}
     failed = sum(1 for u, _t, _p in entries if u in still)
     msg = f"[-] Deleted {len(entries) - failed} file(s)."
@@ -417,9 +416,11 @@ def rename_folder(manager, old_dir: str):
         print(f"[!] {clashes} name(s) already exist in {new_dir}; those get a ' (1)' suffix.")
     if input("Rename? (y/n): ").strip().lower() != 'y':
         return
-    for uuid, v_ts, new_path in plan:
-        manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=new_path)
-    manager.skewer.task_queue.join()
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts,
+                                            new_virtual_path=new_path) for uuid, v_ts, new_path in plan])
+    if errors:
+        input(f"\n[!] {len(errors)} of {len(plan)} file(s) could not be renamed (see the errors above). Press Enter.")
+        return
     input(f"\n[+] Folder renamed to {new_dir}. Press Enter.")
 
 
@@ -476,8 +477,7 @@ def ingest_folder(manager, source: str):
         vault_prefix=prefix,
         overwrite_existing=not keep,
         show_progress=True
-    )
-    manager.skewer.task_queue.join()
+    ).result()
     elapsed = time.perf_counter() - t0
     added = len(manager.vaultdb.get_active_files()) - before
     rate = total_bytes / (1024 * 1024) / elapsed if elapsed else 0.0
@@ -522,8 +522,7 @@ def sync_policy_menu(manager):
                 continue
             print(f"\n{meta['virtual_path']} stops syncing. Copies peers already have stay with them.")
             if input("Mark it local only? (y/n): ").strip().lower() == 'y':
-                manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=uuid, local_only=True)
-                manager.skewer.task_queue.join()
+                manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=uuid, local_only=True).result()
                 input("\n[🔒] Local only. Press Enter.")
 
         elif choice == '2':
@@ -545,8 +544,7 @@ def sync_policy_menu(manager):
             else:
                 print("\n[*] Sync will be retried from a full count of 3.")
             if input("Put it back into sync? (y/n): ").strip().lower() == 'y':
-                manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=row["uuid"], local_only=False)
-                manager.skewer.task_queue.join()
+                manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=row["uuid"], local_only=False).result()
                 input("\n[🟢] Back in sync. Press Enter.")
 
         elif choice == '3':
@@ -953,8 +951,7 @@ def run_cli():
                             source_path=source,
                             virtual_path=v_path,
                             **edit_of
-                        )
-                        manager.skewer.task_queue.join()
+                        ).result()
                         input(f"\n[+] Added as {v_path}. Press Enter.")
                     except Exception as e:
                         input(f"\n[!] Error: {e}\n{traceback.format_exc()}\nPress Enter.")
@@ -965,8 +962,8 @@ def run_cli():
                 if selection:
                     uuid, v_ts = selection
                     try:
-                        open_and_track_ghost_file(manager, uuid, v_ts)
-                        input("\n[+] File closed. Edits saved if there were any. Press Enter.")
+                        saved = open_and_track_ghost_file(manager, uuid, v_ts)
+                        input(f"\n[+] File closed. {'Edits saved' if saved else 'Nothing was changed'}. Press Enter.")
                     except Exception as e:
                         input(f"\n[!] Error: {e}\n{traceback.format_exc()}\nPress Enter.")
 
@@ -1003,14 +1000,13 @@ def run_cli():
                         if not new_path.startswith('/'):
                             new_path = '/' + new_path
                         try:
-                            manager.skewer.push(
+                            final = manager.skewer.push(
                                 LocalOpcodes.LOCAL_RENAME,
                                 uuid=uuid,
                                 v_ts=v_ts,
                                 new_virtual_path=new_path
-                            )
-                            manager.skewer.task_queue.join()
-                            input("\n[+] Renamed successfully! Press Enter.")
+                            ).result()
+                            input(f"\n[+] Renamed to {final}. Press Enter.")
                         except Exception as e:
                             input(f"\n[!] Error: {e}. Press Enter.")
 
@@ -1028,8 +1024,7 @@ def run_cli():
                             uuid=uuid,
                             active_v_ts=active_v_ts,
                             archived_v_ts=archived_v_ts
-                        )
-                        manager.skewer.task_queue.join()
+                        ).result()
                         input("\n[+] Version restored successfully! Press Enter.")
                     except Exception as e:
                         input(f"\n[!] Error: {e}\n{traceback.format_exc()}\nPress Enter.")
@@ -1059,8 +1054,7 @@ def run_cli():
             elif choice == '7':
                 print("\n" + "="*40 + "\n 🧹 RUNNING DEFRAGMENTATION\n" + "="*40)
                 try:
-                    manager.skewer.push(LocalOpcodes.VACUUM)
-                    manager.skewer.task_queue.join()
+                    manager.skewer.push(LocalOpcodes.VACUUM).result()
                     input("\n[+] Vacuum complete. Press Enter.")
                 except Exception as e:
                     input(f"\n[!] Error during defragmentation: {e}\n{traceback.format_exc()}\nPress Enter.")
@@ -1114,11 +1108,15 @@ def run_cli():
                                         worker.peers.mark_device_compromised(t_hash)
                                         print(f"[☠️] {paired_peers[idx].get('device_name', 'Device')} flagged for NUCLEAR_WIPE.")
 
-                    manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=mp, weak_pass=wp)
-                    manager.skewer.task_queue.join()
+                    error = manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=mp, weak_pass=wp).exception()
 
-                    print("\n[+] Master Key Rotated & Ledger Wiped!")
-                    print("[*] Vault is now LOCKED for security. You must re-authenticate with the new password.")
+                    # The backend locks the vault whether or not the rotation worked.
+                    if error:
+                        print(f"\n[!] The key was NOT rotated: {error}")
+                        print("[*] The vault was locked. Open it again with the same password.")
+                    else:
+                        print("\n[+] Master Key Rotated & Ledger Wiped!")
+                        print("[*] Vault is now LOCKED for security. You must re-authenticate.")
                     input("Press Enter to return to the Main Menu...")
 
                     stop_vault_services(manager)
@@ -1144,8 +1142,7 @@ def run_cli():
                         old_wp=old_wp,
                         new_mp=new_mp,
                         new_wp=new_wp
-                    )
-                    manager.skewer.task_queue.join()
+                    ).result()
                     input("\n[+] Password successfully changed! Vault remains active. Press Enter.")
                 except Exception as e:
                     input(f"\n[!] Error changing password: {e}\nPress Enter.")

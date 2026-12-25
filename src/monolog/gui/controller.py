@@ -39,7 +39,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 from monolog import VERSION_LABEL, cli, paths
 from monolog.crypto_core import AesGcm, MfaKdf, hashing
-from monolog.daemons import TaSkewer
+from monolog.daemons import TaSkewer, errors_of
 from monolog.daemons.syncledger import ledger_path_for, legacy_ledger_path
 from monolog.network.network_worker import NetworkWorker
 from monolog.orchestrator import VaultManager
@@ -136,6 +136,12 @@ def friendly_error(message: str) -> str:
     if message.strip() in ("InvalidTag", "invalid tag"):
         return "Wrong master or weak password."
     return message
+
+
+def error_list(errors, limit: int = 8) -> str:
+    """The reasons behind failed vault tasks, for a dialog's details: each reason once."""
+    lines = list(dict.fromkeys(str(e) or type(e).__name__ for e in errors))
+    return "\n".join(lines[:limit] + ([f"… and {len(lines) - limit} more"] if len(lines) > limit else []))
 
 
 def log_open_failure(message: str, tb: str):
@@ -568,7 +574,7 @@ def run_ingest(manager, items, keep_both, report=None):
     with manager.io_lock:
         before = len(manager.vaultdb.get_active_files())
     t0 = time.perf_counter()
-    expected = []
+    failed, errors = 0, []
     for n, item in enumerate(files):
         report({"kind": "files", "title": item["name"], "done": n, "total": len(files)})
         target, extra = item["target"], {}
@@ -578,46 +584,52 @@ def run_ingest(manager, items, keep_both, report=None):
                     target = manager.vaultdb.assign_name(target)
             else:
                 extra = {"existing_uuid": item["clash"][0], "existing_v_ts": item["clash"][1]}
-        skewer.push(LocalOpcodes.LOCAL_INGEST, source_path=item["source"], virtual_path=target, **extra)
-        skewer.task_queue.join()
-        expected.append(target)
+        error = skewer.push(LocalOpcodes.LOCAL_INGEST, source_path=item["source"], virtual_path=target,
+                            **extra).exception()
+        if error:
+            failed += 1
+            errors.append(error)
     if files:
         report({"kind": "files", "title": files[-1]["name"], "done": len(files), "total": len(files)})
     for item in folders:
         report({"kind": "folder", "title": item["name"], "files": item["files"]})
-        skewer.push(LocalOpcodes.LOCAL_BATCH, folder_path=item["source"], vault_prefix=item["prefix"],
-                    overwrite_existing=not keep_both, show_progress=True)
-        skewer.task_queue.join()
+        task = skewer.push(LocalOpcodes.LOCAL_BATCH, folder_path=item["source"], vault_prefix=item["prefix"],
+                           overwrite_existing=not keep_both, show_progress=True)
+        if task.exception():                         # a folder is one commit: all of it or nothing
+            failed += item["files"]
+            errors.append(task.exception())
+            continue
+        skipped = task.result()["skipped"]
+        if len(skipped) > item["too_long"]:          # those were already agreed to be left out
+            failed += len(skipped) - item["too_long"]
+            errors += [f"{path}: {reason}" for path, reason in skipped]
     with manager.io_lock:
         after = len(manager.vaultdb.get_active_files())
-        present = manager._index_active_paths()
     return {
         "added": after - before,
         "total": len(files) + sum(i["files"] for i in folders),
-        "failed": sum(1 for t in expected if t not in present),
+        "failed": failed,
+        "errors": errors,
         "bytes": sum(i["bytes"] for i in files) + sum(i["bytes"] for i in folders),
         "elapsed": time.perf_counter() - t0,
     }
 
 
 def run_delete(manager, entries, report=None):
-    """cli.delete_entries: one LOCAL_DELETE per file through the skewer."""
-    for uuid, v_ts, _path in entries:
-        manager.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts)
-    manager.skewer.task_queue.join()
+    """cli.delete_entries: one LOCAL_DELETE per file through the skewer.
+    Returns (files deleted, files that are still there, errors)."""
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts)
+                        for uuid, v_ts, _path in entries])
     with manager.io_lock:
         still = {u for u, _ in manager.vaultdb.get_active_files()}
     failed = sum(1 for u, _t, _p in entries if u in still)
-    return len(entries) - failed, failed
+    return len(entries) - failed, failed, errors
 
 
 def run_rename_file(manager, uuid, v_ts, new_path, report=None):
-    manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=new_path)
-    manager.skewer.task_queue.join()
-    with manager.io_lock:
-        active = dict(manager.vaultdb.get_active_files())
-        meta = manager.vaultdb.get_meta(uuid, active[uuid]) if uuid in active else None
-    return meta["virtual_path"] if meta else None
+    """LOCAL_RENAME through the skewer. Returns the path the file has now."""
+    return manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts,
+                               new_virtual_path=new_path).result()
 
 
 def plan_rename_folder(manager, old_dir, new_dir, report=None):
@@ -634,11 +646,10 @@ def plan_rename_folder(manager, old_dir, new_dir, report=None):
 
 
 def run_rename_folder(manager, plan, report=None):
-    """cli.rename_folder: one LOCAL_RENAME per file under the folder."""
-    for uuid, v_ts, new_path in plan:
-        manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts, new_virtual_path=new_path)
-    manager.skewer.task_queue.join()
-    return len(plan)
+    """cli.rename_folder: one LOCAL_RENAME per file under the folder. Returns (renamed, errors)."""
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_RENAME, uuid=uuid, v_ts=v_ts,
+                                            new_virtual_path=new_path) for uuid, v_ts, new_path in plan])
+    return len(plan) - len(errors), errors
 
 
 def list_deleted(manager, report=None):
@@ -663,48 +674,32 @@ def list_deleted(manager, report=None):
 
 
 def run_restore(manager, items, report=None):
-    """One LOCAL_RESTORE per file, as the CLI does. Returns (restored, failed):
-    the skewer swallows errors, so success is read back from the vault."""
-    for item in items:
-        manager.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=item["uuid"], active_v_ts=0,
-                            archived_v_ts=item["v_ts"])
-    manager.skewer.task_queue.join()
-    with manager.io_lock:
-        active = {u for u, _ in manager.vaultdb.get_active_files()}
-    ok = sum(1 for i in items if i["uuid"] in active)
-    return ok, len(items) - ok
+    """One LOCAL_RESTORE per file, as the CLI does. Returns (restored, errors)."""
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=item["uuid"], active_v_ts=0,
+                                            archived_v_ts=item["v_ts"]) for item in items])
+    return len(items) - len(errors), errors
 
 
 def run_defragment(manager, report=None):
     """VACUUM through the skewer (CLI option 7). Returns (bytes before, after)."""
     before = os.path.getsize(manager.filepath)
-    manager.skewer.push(LocalOpcodes.VACUUM)
-    manager.skewer.task_queue.join()
+    manager.skewer.push(LocalOpcodes.VACUUM).result()
     return before, os.path.getsize(manager.filepath)
 
 
 def run_change_password(manager, old_mp, old_wp, new_mp, new_wp, report=None):
-    """CHANGE_PASS through the skewer (CLI option 9). The current password is
-    checked first (read-only), because a failure inside the skewer is only
-    printed; afterwards the header is read back to confirm the change."""
-    kek = MfaKdf(existing_salt=bytes(manager.salt)).derive(old_mp, old_wp)
-    if not hmac.compare_digest(bytes(kek), bytes(manager.kek_hash)):
-        raise PermissionError("The current master password or PIN is wrong.")
-    old_salt = bytes(manager.salt)
-    manager.skewer.push(LocalOpcodes.CHANGE_PASS, old_mp=old_mp, old_wp=old_wp, new_mp=new_mp, new_wp=new_wp)
-    manager.skewer.task_queue.join()
-    with manager.io_lock:
-        new_salt = manager.vaultio.read_header()[4]
-    if new_salt == old_salt:
-        raise RuntimeError("The password was not changed. The console has the details.")
+    """CHANGE_PASS through the skewer (CLI option 9). The surgeon checks the
+    current password; a wrong one raises PermissionError and changes nothing."""
+    manager.skewer.push(LocalOpcodes.CHANGE_PASS, old_mp=old_mp, old_wp=old_wp,
+                        new_mp=new_mp, new_wp=new_wp).result()
     return True
 
 
 def run_sync_policy(manager, uuids, local_only, report=None):
-    for uuid in uuids:
-        manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=uuid, local_only=local_only)
-    manager.skewer.task_queue.join()
-    return len(uuids)
+    """One LOCAL_SYNC_POLICY per file. Returns (files changed, errors)."""
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_SYNC_POLICY, uuid=uuid, local_only=local_only)
+                        for uuid in uuids])
+    return len(uuids) - len(errors), errors
 
 
 def decrypt_to(manager, uuid, v_ts, write):
@@ -772,8 +767,9 @@ def open_ghost(manager, uuid, v_ts, report=None):
 
 def save_ghost(manager, session, report=None):
     """The LOCAL_EDIT push the CLI makes after 'press Enter'. reingest_edit
-    re-ingests only if the file changed, and shreds the ghost either way."""
-    manager.skewer.push(
+    re-ingests only if the file changed, and shreds the ghost either way.
+    Returns True if a new version was saved."""
+    task = manager.skewer.push(
         LocalOpcodes.LOCAL_EDIT,
         ghost_filepath=session["ghost_path"],
         original_hash=session["original_hash"],
@@ -783,14 +779,14 @@ def save_ghost(manager, session, report=None):
         active_v_ts=session["v_ts"],
         ghost_io=session["ghost_io"],
     )
-    manager.skewer.task_queue.join()
-    with manager.io_lock:
-        active = dict(manager.vaultdb.get_active_files())
+    error = task.exception()
     try:
         session["ghost_io"].wipe_session()
     except Exception:
         traceback.print_exc()
-    return active.get(session["uuid"]) != session["v_ts"]
+    if error:
+        raise error
+    return task.result()
 
 
 def discard_ghost(session, report=None):
@@ -1246,11 +1242,10 @@ def run_rotate_dek(manager, master: str, weak: str, report=None):
     rotation fails. Sync is stopped and every queued vault task finishes
     before the vault is rewritten. Afterwards the vault is LOCKED (the backend
     locks it), so this stops the services without a second lock_vault().
-    Returns True if the key changed (read back from the header)."""
+    Raises the backend's error if the key was not rotated."""
     kek = MfaKdf(existing_salt=bytes(manager.salt)).derive(master, weak)
     if not hmac.compare_digest(bytes(kek), bytes(manager.kek_hash)):
         raise PermissionError("The master password or PIN is wrong.")
-    old_salt = bytes(manager.salt)
     daemon = getattr(manager, "sync_daemon", None)
     if daemon:
         daemon.stop()
@@ -1264,14 +1259,10 @@ def run_rotate_dek(manager, master: str, weak: str, report=None):
         if worker.sync_lock.acquire(timeout=60):        # a sync session holds this
             worker.sync_lock.release()
     manager.skewer.task_queue.join()
-    manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=master, weak_pass=weak)
-    manager.skewer.task_queue.join()
     try:
-        new_salt = manager.vaultio.read_header()[4]
-    except Exception:
-        new_salt = old_salt
-    cli.stop_vault_services(manager)
-    return bytes(new_salt) != old_salt
+        manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=master, weak_pass=weak).result()
+    finally:
+        cli.stop_vault_services(manager)
 
 
 def stop_after_rotate(manager, report=None):
@@ -1499,6 +1490,12 @@ class VaultController(QObject):
     def _task_failed(self, message, tb):
         print(tb, file=sys.stderr)
         self.inform("Something went wrong", friendly_error(message), danger=True)
+
+    def _report_errors(self, title, verb, errors):
+        """After a job over several files: says how many failed and why, if any did."""
+        if errors:
+            self.inform(title, f"{len(errors)} file(s) could not be {verb}.", danger=True,
+                        details=error_list(errors))
 
     def inform(self, title, message, danger=False, details=""):
         dialogs.MessageDialog(self.w, title, message, danger=danger, details=details).exec()
@@ -1843,6 +1840,8 @@ class VaultController(QObject):
         busy = dialogs.BusyDialog(self.w, title, "Finishing queued vault work, then closing the vault file…")
         busy.open()
 
+        unsaved = []
+
         def work(report=None):
             # Open edit sessions: save if changed (LOCAL_EDIT through the skewer,
             # which shreds the ghost either way) while the skewer still runs.
@@ -1852,8 +1851,9 @@ class VaultController(QObject):
                         save_ghost(manager, session)
                     else:
                         discard_ghost(session)
-                except Exception:
+                except Exception as exc:
                     traceback.print_exc()
+                    unsaved.append(f"{session['name']}: {exc}")
             if clone is not None:
                 cancel_clone(clone["manager"], clone["worker"])
             if manager is not None:
@@ -1865,6 +1865,9 @@ class VaultController(QObject):
         def finish(*_):
             self._shutting_down = False
             busy.done(1)
+            if unsaved:
+                self.inform("Some edits were not saved", "The vault was locked, but these open files could not "
+                            "be saved.", danger=True, details=error_list(unsaved))
             if close_app:
                 self.w.allow_close()
                 self.w.close()
@@ -2340,11 +2343,11 @@ class VaultController(QObject):
                 return
             self.refresh_files()
             rate = summary["bytes"] / (1024 * 1024) / summary["elapsed"] if summary["elapsed"] else 0.0
-            self.w.vault.status.set_left([f"Ingested {summary['total']} file(s) in {summary['elapsed']:.2f} s "
+            self.w.vault.status.set_left([f"Ingested {summary['total'] - summary['failed']} file(s) in {summary['elapsed']:.2f} s "
                                           f"({rate:.1f} MB/s), {summary['added']} new"])
             if summary["failed"]:
-                self.inform("Ingest finished with errors", f"{summary['failed']} file(s) could not be added. "
-                            "The console has the details.", danger=True)
+                self.inform("Ingest finished with errors", f"{summary['failed']} file(s) could not be added.",
+                            danger=True, details=error_list(summary["errors"]))
 
         def failed(msg, tb):
             self._job = None
@@ -2478,14 +2481,14 @@ class VaultController(QObject):
             return
 
         def done(result):
-            ok, failed = result
+            ok, failed, errors = result
             if not self._live(manager):
                 return
             self.refresh_files()
             self.notify(f"Deleted {ok} file(s). File > Restore Deleted Files… brings them back.")
             if failed:
-                self.inform("Delete finished with errors", f"{failed} file(s) could not be deleted. "
-                            "The console has the details.", danger=True)
+                self.inform("Delete finished with errors", f"{failed} file(s) could not be deleted.",
+                            danger=True, details=error_list(errors))
 
         self.vault_task(run_delete, manager, entries, on_done=done)
 
@@ -2535,9 +2538,7 @@ class VaultController(QObject):
                 return
             self.vault_task(run_rename_file, manager, p["uuid"], p["v_ts"], new_path,
                             on_done=lambda final: self._live(manager) and (
-                                self.refresh_files(),
-                                self.notify(f"Renamed to {final}" if final and final != p["path"]
-                                            else "Rename failed (see the console)")))
+                                self.refresh_files(), self.notify(f"Renamed to {final}")))
             return
 
         raw = ask("Rename folder", "Every file in the folder is renamed. Start with '/' to move the folder "
@@ -2569,9 +2570,15 @@ class VaultController(QObject):
                 return
             if not self._live(manager):
                 return
-            self.vault_task(run_rename_folder, manager, info["plan"],
-                            on_done=lambda n: self._live(manager) and (
-                                self.refresh_files(), self.notify(f"Renamed {n} file(s): {old_dir} -> {new_dir}")))
+            self.vault_task(run_rename_folder, manager, info["plan"], on_done=renamed)
+
+        def renamed(result):
+            ok, errors = result
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.notify(f"Renamed {ok} file(s): {old_dir} -> {new_dir}")
+            self._report_errors("Rename finished with errors", "renamed", errors)
 
         self.vault_task(plan_rename_folder, manager, old_dir, new_dir, on_done=planned)
 
@@ -2655,11 +2662,13 @@ class VaultController(QObject):
         self._edit_busy = True
 
         def done(result):
+            changed, errors = result
             self._edit_busy = False
             if not self._live(manager):
                 return
             self.refresh_files()
-            self.notify(message(result))
+            self.notify(message(changed))
+            self._report_errors("Finished with errors", "moved" if fn is editing.run_moves else "copied", errors)
 
         def failed(msg, tb):
             self._edit_busy = False
@@ -2857,14 +2866,12 @@ class VaultController(QObject):
                 self.vault_task(run_restore, manager, chosen, on_done=restored)
 
         def restored(result):
-            ok, failed = result
+            ok, errors = result
             if not self._live(manager):
                 return
             self.refresh_files()
             self.notify(f"Restored {ok} file(s)")
-            if failed:
-                self.inform("Restore finished with errors", f"{failed} file(s) could not be restored; their "
-                            "data may have been removed by a defragment. The console has details.", danger=True)
+            self._report_errors("Restore finished with errors", "restored", errors)
 
         self.vault_task(list_deleted, manager, on_done=show)
 
@@ -2876,14 +2883,12 @@ class VaultController(QObject):
         items = [{"uuid": p["uuid"], "v_ts": p["v_ts"]} for p in payloads]
 
         def restored(result):
-            ok, failed = result
+            ok, errors = result
             if not self._live(manager):
                 return
             self.refresh_files()
             self.notify(f"Restored {ok} file{'s' if ok != 1 else ''}")
-            if failed:
-                self.inform("Restore finished with errors", f"{failed} file(s) could not be restored; their "
-                            "data may have been removed by a defragment. The console has details.", danger=True)
+            self._report_errors("Restore finished with errors", "restored", errors)
 
         self.vault_task(run_restore, manager, items, on_done=restored)
 
@@ -3007,10 +3012,9 @@ class VaultController(QObject):
             self._after_lock = lambda: self.unlock(path)
             self._shutdown(reason=reason, locked=True)
 
-        def done(changed):
+        def done(_result):
             finish("The data encryption key was rotated. Enter the password to open the vault again. Trusted "
-                   "devices must pair with this vault again before they can sync." if changed else
-                   "The key was not rotated, but the vault was locked. Open it again; the console has details.")
+                   "devices must pair with this vault again before they can sync.")
 
         def failed(msg, tb):
             if getattr(manager, "dek", None):          # still open: the password was wrong
@@ -3115,10 +3119,16 @@ class VaultController(QObject):
                 return
         if not self._live(manager):
             return
-        self.vault_task(run_sync_policy, manager, targets, local_only,
-                        on_done=lambda n: self._live(manager) and (
-                            self.refresh_files(), self.w.vault.status.set_left(
-                                [f"Sync policy updated for {n} file(s)"])))
+
+        def updated(result):
+            ok, errors = result
+            if not self._live(manager):
+                return
+            self.refresh_files()
+            self.w.vault.status.set_left([f"Sync policy updated for {ok} file(s)"])
+            self._report_errors("Sync policy", "changed", errors)
+
+        self.vault_task(run_sync_policy, manager, targets, local_only, on_done=updated)
 
     # =======================================================================
     # Mesh tab

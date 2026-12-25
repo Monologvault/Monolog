@@ -1,15 +1,23 @@
 import queue
 import threading
 import traceback
+from concurrent.futures import Future
 
 from monolog.system import LocalOpcodes
 from monolog.orchestrator.surgeon import VaultDynamicManager
+
+def errors_of(tasks) -> list:
+    """Waits for the given push() results and returns the exceptions of those that failed."""
+    return [e for e in [task.exception() for task in tasks] if e is not None]
+
 
 class TaSkewer:
     def __init__(self, orchestrator):
         self.orchestrator = orchestrator
         self.task_queue = queue.Queue()
         self.running = True
+        # push() and stop() exclude each other, so no task lands behind the pill.
+        self._gate = threading.Lock()
         # Called as fn(opcode) after each task, finished or failed. They only
         # get told that a task ran: they must not write to the vault, and
         # must return quickly (the auto-sync daemon just sets a flag).
@@ -19,11 +27,22 @@ class TaSkewer:
         self.worker_thread = threading.Thread(target=self._process_queue, name="TaSkewerWorker", daemon=True)
         self.worker_thread.start()
 
-    def push(self, opcode: bytes, **kwargs):
-        if not self.running:
-            raise RuntimeError("TaSkewer thread has been stopped. Cannot accept new tasks.")
-            
-        self.task_queue.put({"opcode": opcode, "kwargs": kwargs})
+    def push(self, opcode: bytes, **kwargs) -> Future:
+        """Queues one task and returns its outcome, as a Future.
+
+        push(...).result() waits for the task, returns what the vault operation
+        returned, and raises the error it raised. push(...).exception() waits
+        and returns the error, or None. The outcome is optional: a caller may
+        ignore it, and errors are printed either way. Never wait for an outcome
+        on the skewer's own thread.
+        """
+        task = Future()
+        task.set_running_or_notify_cancel()          # a queued task cannot be cancelled
+        with self._gate:
+            if not self.running:
+                raise RuntimeError("TaSkewer thread has been stopped. Cannot accept new tasks.")
+            self.task_queue.put({"opcode": opcode, "kwargs": kwargs, "outcome": task})
+        return task
 
     def add_listener(self, fn):
         if fn not in self._listeners:
@@ -48,10 +67,11 @@ class TaSkewer:
         first-in first-out, so the worker reaches it only after the last one
         has run. Nothing queued is dropped, however long it takes (L6).
         """
-        if not self.running:
-            return
-        self.running = False                     # push() refuses from here on
-        self.task_queue.put(None)
+        with self._gate:
+            if not self.running:
+                return
+            self.running = False                 # push() refuses from here on
+            self.task_queue.put(None)
         # A task that locks the vault calls stop() from this very thread; it
         # cannot wait for itself, and the pill ends the loop after it returns.
         if self.worker_thread.is_alive() and threading.current_thread() is not self.worker_thread:
@@ -69,13 +89,15 @@ class TaSkewer:
                 break
                 
             # 3. Execute the Task with a STRICT Finally block
+            result = error = None
             try:
                 opcode = task.get("opcode")
                 args = task.get("kwargs", {})
                 
-                self._dispatch(opcode, args)
+                result = self._dispatch(opcode, args)
                 
-            except Exception as e:
+            except BaseException as e:
+                error = e
                 print(f"\n[!] Critical error in TaSkewer queue processor: {e}")
                 traceback.print_exc()
                 
@@ -85,15 +107,22 @@ class TaSkewer:
                 self._notify(task.get("opcode"))
                 # THE FIX: This executes NO MATTER WHAT, guaranteeing the CLI never freezes.
                 self.task_queue.task_done()
+                # Last, so a caller that waited for the outcome finds the task finished.
+                if error is not None:
+                    task["outcome"].set_exception(error)
+                else:
+                    task["outcome"].set_result(result)
+                # The thread now waits in get(): keep no password or error alive meanwhile.
+                task = args = result = error = None
 
     def _dispatch(self, opcode: bytes, args: dict):
-        """Routes opcodes strictly to their target methods."""
+        """Routes opcodes strictly to their target methods and returns what they return."""
         
         # =====================================================================
         # CATEGORY Q1: EVERYDAY LOCAL I/O
         # =====================================================================
         if opcode == LocalOpcodes.LOCAL_INGEST:
-            self.orchestrator.ingest_file(
+            return self.orchestrator.ingest_file(
                 os_filepath=args["source_path"],
                 virtual_filepath=args["virtual_path"],
                 existing_uuid=args.get("existing_uuid"),
@@ -101,7 +130,7 @@ class TaSkewer:
             )
 
         elif opcode == LocalOpcodes.LOCAL_EDIT:
-            self.orchestrator.reingest_edit(
+            return self.orchestrator.reingest_edit(
                 ghost_filepath=args["ghost_filepath"],
                 original_hash=args["original_hash"],
                 original_mtime=args.get("original_mtime", 0.0),
@@ -112,7 +141,7 @@ class TaSkewer:
             )
 
         elif opcode == LocalOpcodes.LOCAL_BATCH:
-            self.orchestrator.batch_ingest(
+            return self.orchestrator.batch_ingest(
                 folder_path=args["folder_path"],
                 vault_prefix=args.get("vault_prefix", ""),
                 overwrite_existing=args.get("overwrite_existing", True),
@@ -120,26 +149,26 @@ class TaSkewer:
             )
 
         elif opcode == LocalOpcodes.LOCAL_SYNC_POLICY:
-            self.orchestrator.set_sync_policy(
+            return self.orchestrator.set_sync_policy(
                 uuid=args["uuid"],
                 local_only=args["local_only"]
             )
 
         elif opcode == LocalOpcodes.LOCAL_DELETE:
-            self.orchestrator.delete_file(
+            return self.orchestrator.delete_file(
                 uuid=args["uuid"],
                 v_ts=args["v_ts"]
             )
 
         elif opcode == LocalOpcodes.LOCAL_RENAME:
-            self.orchestrator.rename_file(
+            return self.orchestrator.rename_file(
                 uuid=args["uuid"],
                 v_ts=args["v_ts"],
                 new_virtual_path=args["new_virtual_path"]
             )
 
         elif opcode == LocalOpcodes.LOCAL_COPY:
-            self.orchestrator.copy_file(
+            return self.orchestrator.copy_file(
                 uuid=args["uuid"],
                 active_v_ts=args["active_v_ts"],
                 new_virtual_path=args["new_virtual_path"]
@@ -147,20 +176,20 @@ class TaSkewer:
 
         elif opcode == LocalOpcodes.LOCAL_FORK:
             
-            self.orchestrator.fork_conflicted_copy(
+            return self.orchestrator.fork_conflicted_copy(
                 uuid=args["uuid"],
                 active_v_ts=args["active_v_ts"]
             )
 
         elif opcode == LocalOpcodes.LOCAL_RESTORE:
-            self.orchestrator.restore_version(
+            return self.orchestrator.restore_version(
                 uuid=args["uuid"],
                 active_v_ts=args.get("active_v_ts", 0),
                 archived_v_ts=args["archived_v_ts"]
             )
 
         elif opcode == LocalOpcodes.LOCAL_MARK_SYNC:
-            self.orchestrator.ledger.mark_synced(
+            return self.orchestrator.ledger.mark_synced(
                 uuid=args["uuid"],
                 data_ts=args["data_ts"],
                 meta_ts=args["meta_ts"],
@@ -171,14 +200,14 @@ class TaSkewer:
         # CATEGORY Q2: NETWORK INBOUND / OUTBOUND DATA
         # =====================================================================
         elif opcode == LocalOpcodes.NET_DEL:
-            self.orchestrator.delete_file(
+            return self.orchestrator.delete_file(
                 uuid=args["uuid"],
                 v_ts=args.get("local_v_ts", 0),
                 override_v_ts=args["remote_v_ts"]
             )
 
         elif opcode == LocalOpcodes.NET_META:
-            self.orchestrator.rename_file(
+            return self.orchestrator.rename_file(
                 uuid=args["uuid"],
                 v_ts=args.get("local_v_ts", 0),
                 new_virtual_path=args["new_virtual_path"],
@@ -186,7 +215,7 @@ class TaSkewer:
             )
 
         elif opcode == LocalOpcodes.NET_BATCH:
-            self.orchestrator.ingest_network_batch(
+            return self.orchestrator.ingest_network_batch(
                 temp_path=args["temp_path"],
                 specs=args["specs"],
                 length=args["length"],
@@ -195,7 +224,7 @@ class TaSkewer:
             )
 
         elif opcode == LocalOpcodes.NET_DATA:
-            self.orchestrator.ingest_network_payload(
+            return self.orchestrator.ingest_network_payload(
                 tmp_filepath=args["tmp_filepath"],
                 virtual_filepath=args["virtual_path"],
                 uuid=args["uuid"],
@@ -236,4 +265,4 @@ class TaSkewer:
             print("[*] Titanium DEK rotation completed. Vault isolated.")
 
         else:
-            print(f"[!] Unrecognized LocalOpcode received: {opcode}")
+            raise ValueError(f"Unrecognized LocalOpcode received: {opcode}")
