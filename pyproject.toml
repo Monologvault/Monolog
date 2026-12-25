@@ -24,7 +24,6 @@ dependencies = [
     "zeroconf>=0.130",
     "keyring>=25",
     "uuid6>=2024.1",
-    "qrcode>=7.4",
     "tqdm>=4.66",
     "PySide6>=6.7",
 ]

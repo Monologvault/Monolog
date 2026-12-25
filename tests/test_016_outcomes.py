@@ -1,4 +1,5 @@
 """0.1.6: the skewer tells whoever queued a task how it ended (it used to only print errors)."""
+import os
 import threading
 
 import pytest
@@ -9,7 +10,6 @@ from monolog.daemons import TaSkewer, errors_of
 from monolog.gui import controller, editing
 from monolog.orchestrator.manager import VaultManager
 from monolog.system import LocalOpcodes
-from monolog.system.ghostfile import GhostFileIO
 
 PASSWORD, PIN = "hunter22", "1234"
 
@@ -163,8 +163,8 @@ def test_a_folder_that_fails_counts_all_its_files(m, tmp_path, monkeypatch):
 
 def test_saving_an_edit_whose_copy_is_gone_is_an_error(m):
     uuid, v_ts = the_file(m)
-    session = {"uuid": uuid, "v_ts": v_ts, "name": "a.txt", "ghost_io": GhostFileIO(),
-               "ghost_path": "Z:/gone/a.txt", "original_hash": b"", "original_mtime": 0, "original_size": 0}
+    session = {"name": "a.txt", "edit": m.checkout_file(uuid, v_ts)}
+    os.remove(session["edit"]["ghost_filepath"])
     with pytest.raises(FileNotFoundError, match="nothing was saved"):
         controller.save_ghost(m, session)
 

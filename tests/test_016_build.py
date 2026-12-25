@@ -58,6 +58,15 @@ def test_published_files_are_never_replaced(made):
     assert (folder / "SHA256SUMS.txt").read_text() == "published sums"
 
 
+def test_a_release_build_needs_the_release_key(monkeypatch):
+    from monolog import updates
+    monkeypatch.setattr(updates.release_key, "PUBLIC_KEY", "")
+    with pytest.raises(SystemExit, match="newkey"):
+        build.check_release_key()
+    monkeypatch.setattr(updates.release_key, "PUBLIC_KEY", "AAAA")
+    build.check_release_key()
+
+
 def test_no_website_repository_is_not_an_error(made, tmp_path):
     files, sums, _site = made
     assert build.copy_to_site(files, sums, str(tmp_path / "missing")) == []

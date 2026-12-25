@@ -19,7 +19,7 @@ FROZEN = paths.FROZEN                       # running from a PyInstaller build
 # ~/MonoLog for an installed app, the repository root in a source checkout.
 DATA_ROOT = paths.enter_data_root()
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -129,7 +129,10 @@ def main() -> int:
     app.aboutToQuit.connect(controller.emergency_shutdown)
     window.setAttribute(Qt.WA_DeleteOnClose, False)
     window.show()
-    return app.exec()
+    QTimer.singleShot(0, controller.updater.start)
+    code = app.exec()
+    controller.updater.run_pending_installer()      # the vault is locked and its file closed by now
+    return code
 
 
 if __name__ == "__main__":

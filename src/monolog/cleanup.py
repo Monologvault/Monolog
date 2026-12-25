@@ -1,7 +1,9 @@
-"""Removes everything MonoLog Vault keeps on this device except vaults and their ledgers.
+"""Removes what MonoLog Vault keeps on this device, for the Windows uninstaller.
 
-The Windows uninstaller runs `MonoLog.exe --purge-local-data` before it deletes
-the program files. What stays:
+Before it deletes the program files, the uninstaller asks whether this data
+should go too. No (the default) runs `MonoLog.exe --purge-temp-data`: only
+temporary leftovers go, see purge_temp_data(). Yes runs `--purge-local-data`,
+which removes everything except vaults and their ledgers. What stays then:
   * every vault (.scaf), wherever it is;
   * every sync ledger (%LOCALAPPDATA%\\MonoLog\\Ledgers, or an older one
     next to its vault);
@@ -16,7 +18,8 @@ What goes:
   * Ghost Mode temp folders a crash left behind (overwritten, then deleted);
   * the log, the Home page's vault list, stale lock files and used
     (.restored) backups;
-  * the app settings file (settings.json in the app data folder: zoom, theme, view, ribbon layout and automatic defragment).
+  * the app settings file (settings.json in the app data folder: zoom, theme, view, ribbon layout,
+    automatic defragment and the update check), and an installer the update check downloaded.
 """
 import json
 import os
@@ -24,9 +27,10 @@ import shutil
 import tempfile
 
 from monolog.secure_erase import shred_file
+from monolog.vaultformat import BACKUP_SIZES, USED_SUFFIX
 
 LIBRARY_FILE = ".monolog_home.json"
-BACKUP_SUFFIXES = (".ahs", ".als", ".ams")
+BACKUP_SUFFIXES = tuple(BACKUP_SIZES)
 
 
 def _remove(path: str, removed: list):
@@ -67,12 +71,33 @@ def _vault_leftovers(vault_path: str, removed: list):
     """A vault's lock file and used backups; never the vault, ledger or live backups."""
     _remove(vault_path + ".lock", removed)
     for suffix in BACKUP_SUFFIXES:
-        _remove(vault_path + suffix + ".restored", removed)
+        _remove(vault_path + suffix + USED_SUFFIX, removed)
+
+
+def _temp_folders(prefix: str) -> list:
+    tmp = tempfile.gettempdir()
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        return []
+    return [p for p in (os.path.join(tmp, n) for n in names if n.startswith(prefix)) if os.path.isdir(p)]
+
+
+def purge_temp_data() -> list:
+    """Only what is never wanted again: decrypted copies a crash left in the temp folder
+    (overwritten, then deleted) and a downloaded installer. The device identity, trusted
+    devices, settings and log stay. Returns what was removed."""
+    from monolog.updates import downloads_dir
+    removed = []
+    for folder in _temp_folders("monolog_ghost_"):
+        _shred_tree(folder, removed)
+    _remove(downloads_dir(), removed)
+    return removed
 
 
 def purge_local_data(data_root: str = None) -> list:
     """Deletes MonoLog's own files from this device. Returns what was removed."""
-    removed = []
+    removed = purge_temp_data()
     data_root = data_root or os.path.join(os.path.expanduser("~"), "MonoLog")
     vaults_dir = os.path.join(data_root, "Vaults")
 
@@ -84,20 +109,11 @@ def purge_local_data(data_root: str = None) -> list:
     except Exception:  # noqa: BLE001 - keyring backends raise many types
         pass
 
-    # 2. Temp folder: trusted devices, test nodes, Ghost Mode leftovers.
-    tmp = tempfile.gettempdir()
+    # 2. Temp folder: trusted devices and test nodes.
     for name in ("known_devices.db", "known_devices.db-journal"):
-        _remove(os.path.join(tmp, name), removed)
-    try:
-        entries = os.listdir(tmp)
-    except OSError:
-        entries = []
-    for name in entries:
-        path = os.path.join(tmp, name)
-        if name.startswith("sv_node_") and os.path.isdir(path):
-            _remove(path, removed)
-        elif name.startswith("monolog_ghost_") and os.path.isdir(path):
-            _shred_tree(path, removed)
+        _remove(os.path.join(tempfile.gettempdir(), name), removed)
+    for folder in _temp_folders("sv_node_"):
+        _remove(folder, removed)
 
     # 3. Vaults the Home page knew about, anywhere on disk: lock files and
     #    used backups only.

@@ -22,13 +22,14 @@ Adapters (the only places the desktop app departs from a straight CLI call):
   plan_rename_folder() / run_rename_folder()   cli.rename_folder without input().
   open_ghost() / save_ghost()        cli.open_and_track_ghost_file, split at
                       its "press Enter when you are done" prompt.
+
+Work that belongs to the vault (opening with crash recovery, decrypting,
+renaming or deleting a locked vault's files) is in the backend; this file calls it.
 """
-import hashlib
 import hmac
 import json
 import math
 import os
-import struct
 import sys
 import time
 import traceback
@@ -38,18 +39,21 @@ from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from monolog import VERSION_LABEL, cli, paths
-from monolog.crypto_core import AesGcm, MfaKdf, hashing
+from monolog.crypto_core import MfaKdf, hashing
 from monolog.daemons import TaSkewer, errors_of
-from monolog.daemons.syncledger import ledger_path_for, legacy_ledger_path
+from monolog.daemons.syncledger import ledger_path_for, path_key as defrag_key
+from monolog.network.discovery import sync_problem
 from monolog.network.network_worker import NetworkWorker
 from monolog.orchestrator import VaultManager
+from monolog.orchestrator.vaultfiles import (delete_vault_files, rename_vault_files, same_path,
+                                             valid_vault_name)
 from monolog.system import LocalOpcodes
-from monolog.system.ghostfile import GhostFileIO
 from monolog.vaultmap import VaultDatabase
 
 from monolog.gui import dialogs, editing, ribbon_layout
 from monolog.gui import theme as ui_theme
 from monolog.gui import zoom as ui_zoom
+from monolog.gui.updating import Updater
 from monolog.gui.workers import GuiTransferProgress, TaskRunner, UiCallbackBridge
 
 # ~/MonoLog/Vaults when installed, <repo>/Vaults in a source checkout (see paths.py).
@@ -270,10 +274,6 @@ def save_library(lib: dict):
     os.replace(tmp, library_path())
 
 
-def same_path(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
-
-
 def library_entries(lib: dict) -> list:
     """Remembered vaults, plus any *.scaf in Vaults/ (e.g. made by the CLI) that
     was not removed from Home."""
@@ -295,106 +295,6 @@ def library_entries(lib: dict) -> list:
                         "meta": "File not found" if missing else f"Modified {modified}"})
     entries.sort(key=lambda e: e["name"].lower())
     return entries
-
-
-# ---------------------------------------------------------------------------
-# Crash-recovery backups. VaultIO writes <vault>.ahs (header), .als (key
-# lockbox) and .ams (map pointer) before it changes those zones and deletes
-# them afterwards, so they only survive an interrupted write. They sit next
-# to the vault file, not in %APPDATA%.
-# ---------------------------------------------------------------------------
-BACKUP_SIZES = {".ahs": 23, ".als": 60, ".ams": 44}
-
-
-def vault_side_files(path: str) -> list:
-    """Files that belong to a vault: the .scaf, its sync ledger (in the app
-    data folder, plus one from an older release next to the vault), the lock
-    file and the crash-recovery backups."""
-    backups = [path + s for s in BACKUP_SIZES] + [path + s + ".restored" for s in BACKUP_SIZES]
-    ledgers = [ledger_path_for(path), legacy_ledger_path(path)]
-    return [path] + ledgers + [path + ".lock"] + backups
-
-
-def delete_vault_files(path: str, report=None) -> list:
-    """Deletes (does not zeroize) a vault and its side files. The .scaf goes
-    first: if another program has it open, nothing else is touched."""
-    os.remove(path)
-    removed = [path]
-    for extra in vault_side_files(path)[1:]:
-        if os.path.exists(extra):
-            try:
-                os.remove(extra)
-                removed.append(extra)
-            except OSError as exc:
-                print(f"[gui] could not delete {extra}: {exc}", file=sys.stderr)
-    return removed
-
-
-def vault_backups(path: str) -> dict:
-    found = {}
-    for suffix, size in BACKUP_SIZES.items():
-        try:
-            with open(path + suffix, "rb") as f:
-                data = f.read()
-        except OSError:
-            continue
-        if len(data) == size:                      # rescue_vault() checks the same sizes
-            found[suffix] = data
-    return found
-
-
-def vault_opens_with_backups(path: str, backups: dict, master: str, weak: str) -> bool:
-    """Read-only dry run: would the vault decrypt (key, pointer and map) if
-    the backups replaced the zones they cover? Nothing is written."""
-    with open(path, "rb") as f:
-        head = f.read(127)
-    header = backups.get(".ahs", head[0:23])
-    lockbox = backups.get(".als", head[23:83])
-    pointer = backups.get(".ams", head[83:127])
-    magic, _major, _minor, _patch, salt = struct.unpack(">4sBBB16s", header)
-    if magic != b"SCAF":
-        return False
-    kek = MfaKdf(existing_salt=salt).derive(master, weak)
-    dek = AesGcm(kek).decrypt_cipherstream(lockbox[:12], lockbox[12:])      # wrong password -> raises
-    offset, length = struct.unpack(">QQ", AesGcm(dek).decrypt_cipherstream(pointer[:12], pointer[12:]))
-    if length:
-        with open(path, "rb") as f:
-            f.seek(offset)
-            blob = f.read(length)
-        AesGcm(dek).decrypt_cipherstream(blob[:12], blob[12:])
-    return True
-
-
-def try_backup_rescue(manager, master: str, weak: str) -> list:
-    """Called when a vault did not open. If its backups make it open with
-    THIS password, restore them with the backend's VaultIO.rescue_vault().
-
-    This writes before the vault is booted, so there is no TaSkewer yet to
-    route it through. It runs while this process holds the vault's exclusive
-    OS lock (taken by VaultManager) and before any service, sync or skewer
-    thread exists, so nothing else can be writing the file."""
-    backups = vault_backups(manager.filepath)
-    if not backups:
-        return []
-    try:
-        if not vault_opens_with_backups(manager.filepath, backups, master, weak):
-            return []
-    except Exception:          # wrong password, or the backups do not help
-        return []
-    with manager.io_lock:
-        manager.vaultio.rescue_vault()
-    print(f"[gui] {os.path.basename(manager.filepath)} restored from backups {sorted(backups)}", file=sys.stderr)
-    return sorted(backups)
-
-
-def retire_backups(path: str, used: list):
-    """After a successful rescue, keep the used backups as *.restored (never
-    applied again automatically) instead of deleting them."""
-    for suffix in used:
-        try:
-            os.replace(path + suffix, path + suffix + ".restored")
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -434,21 +334,8 @@ def boot_services(manager, bridge: UiCallbackBridge) -> str:
 
 def unlock_vault(path, master, weak, bridge, report=None):
     manager = VaultManager(path)
-    manager.gui_rescued = []
     try:
-        try:
-            manager.unlock_hash(master, weak)
-            manager.boot_vault()
-        except Exception:
-            # Right password but a damaged header/lockbox/pointer? Its backups
-            # may fix it. A wrong password fails the dry run and changes nothing.
-            used = try_backup_rescue(manager, master, weak)
-            if not used:
-                raise
-            manager.unlock_hash(master, weak)
-            manager.boot_vault()
-            retire_backups(path, used)
-            manager.gui_rescued = used
+        manager.gui_rescued = manager.open_vault(master, weak)
     except Exception:
         manager.release_without_saving()
         raise
@@ -702,18 +589,6 @@ def run_sync_policy(manager, uuids, local_only, report=None):
     return len(uuids) - len(errors), errors
 
 
-def decrypt_to(manager, uuid, v_ts, write):
-    """Read-only decrypt, chunk by chunk (as open_and_track_ghost_file does)."""
-    with manager.io_lock:
-        chunks = manager.hashmap.get_meta(uuid, v_ts)
-        if not chunks:
-            raise FileNotFoundError("The file's chunks are missing from the vault map.")
-        aes = AesGcm(manager.dek)
-        for chunk in chunks:
-            ct = manager.vaultio.read_cargo(chunk["start"], chunk["end"])
-            write(aes.decrypt_cipherstream(chunk["iv"], ct))
-
-
 def run_export(manager, entries, dest_dir, report=None):
     """Decrypts to the chosen OS folder. entries: (uuid, v_ts, relative path)."""
     written = []
@@ -722,7 +597,7 @@ def run_export(manager, entries, dest_dir, report=None):
         out = unique_path(os.path.join(dest_dir, *rel.split("/")))
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "wb") as fh:
-            decrypt_to(manager, uuid, v_ts, fh.write)
+            manager.decrypt_file(uuid, v_ts, fh.write)
         written.append(out)
     report({"title": "", "done": len(entries), "total": len(entries)})
     return written
@@ -735,7 +610,7 @@ def load_preview(manager, uuid, v_ts, report=None):
     after Qt has decoded it. The per-chunk `bytes` that AES-GCM returns are
     immutable and are dropped here; Python frees them but cannot wipe them."""
     buf = bytearray()
-    decrypt_to(manager, uuid, v_ts, buf.extend)
+    manager.decrypt_file(uuid, v_ts, buf.extend)
     return buf
 
 
@@ -745,23 +620,17 @@ def wipe(buf):
 
 
 def open_ghost(manager, uuid, v_ts, report=None):
-    """cli.open_and_track_ghost_file, up to and including the launch."""
+    """cli.open_and_track_ghost_file, up to and including the launch. The
+    session holds the file's name and the LOCAL_EDIT arguments that take it back."""
     with manager.io_lock:
         meta = manager.vaultdb.get_meta(uuid, v_ts)
-    if not meta:
-        raise FileNotFoundError("File metadata is missing from the vault.")
-    ghost_io = GhostFileIO()
-    name = os.path.basename(meta["virtual_path"])
-    ghost_path = ghost_io.create_ghost_path(name)
-    decrypt_to(manager, uuid, v_ts, lambda pt: ghost_io.write_decrypted_chunk(ghost_path, pt))
-    with open(ghost_path, "rb") as fh:
-        original_hash = hashlib.sha256(fh.read()).digest()
-    session = {
-        "uuid": uuid, "v_ts": v_ts, "name": name, "ghost_io": ghost_io, "ghost_path": ghost_path,
-        "original_hash": original_hash, "original_mtime": os.path.getmtime(ghost_path),
-        "original_size": os.path.getsize(ghost_path),
-    }
-    ghost_io.launch_file(ghost_path)
+    edit = manager.checkout_file(uuid, v_ts)
+    session = {"name": os.path.basename(meta["virtual_path"]), "edit": edit}
+    try:
+        edit["ghost_io"].launch_file(edit["ghost_filepath"])
+    except Exception:                       # no program opens this type: leave no decrypted copy
+        discard_ghost(session)
+        raise
     return session
 
 
@@ -769,19 +638,10 @@ def save_ghost(manager, session, report=None):
     """The LOCAL_EDIT push the CLI makes after 'press Enter'. reingest_edit
     re-ingests only if the file changed, and shreds the ghost either way.
     Returns True if a new version was saved."""
-    task = manager.skewer.push(
-        LocalOpcodes.LOCAL_EDIT,
-        ghost_filepath=session["ghost_path"],
-        original_hash=session["original_hash"],
-        original_mtime=session["original_mtime"],
-        original_size=session["original_size"],
-        uuid=session["uuid"],
-        active_v_ts=session["v_ts"],
-        ghost_io=session["ghost_io"],
-    )
+    task = manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **session["edit"])
     error = task.exception()
     try:
-        session["ghost_io"].wipe_session()
+        session["edit"]["ghost_io"].wipe_session()
     except Exception:
         traceback.print_exc()
     if error:
@@ -790,9 +650,7 @@ def save_ghost(manager, session, report=None):
 
 
 def discard_ghost(session, report=None):
-    ghost_io = session["ghost_io"]
-    ghost_io.secure_shred(session["ghost_path"])
-    ghost_io.wipe_session()
+    session["edit"]["ghost_io"].wipe_session()          # shreds every file in it first
 
 
 def read_ledger(manager, report=None):
@@ -841,7 +699,7 @@ def scan_peers(worker, modes=("SYNC", "PAIR"), report=None):
                 "name": name, "short_hash": hash_str[:8], "hash": peer_hash,
                 "ip": data["ip"], "port": data["port"], "mode": beacon,
                 "trusted": bool(trusted), "paused": bool(trusted and trusted.get("is_paused") == 1),
-                "compromised": bool(compromised),
+                "compromised": bool(compromised), "problem": sync_problem(data),
             }
     return list(found.values())
 
@@ -1120,11 +978,6 @@ DEFRAG_DEFAULT_HOURS = 30 * 24            # every 30 days
 DEFRAG_MAX_HOURS = 180 * 24
 
 
-def defrag_key(path: str) -> str:
-    full = os.path.normcase(os.path.abspath(path))
-    return hashlib.sha3_256(full.encode("utf-8")).hexdigest()[:24]
-
-
 def defrag_entry(settings: dict, path: str, now: float):
     """(entry, new). entry: enabled, hours (the interval, 1 hour to 180 days),
     unit ("hours" / "days", how Settings shows it) and last (when the count
@@ -1185,52 +1038,6 @@ def move_defrag_entry(settings: dict, old_path: str, new_path: str):
     table = settings.get("defrag")
     if isinstance(table, dict) and defrag_key(old_path) in table:
         table[defrag_key(new_path)] = table.pop(defrag_key(old_path))
-
-
-# ---------------------------------------------------------------------------
-# Rename a vault (Settings > Change vault name). Only while it is locked.
-# ---------------------------------------------------------------------------
-def valid_vault_name(name: str) -> str:
-    """'' if name is a usable file name for a vault, else why not."""
-    stem = name[:-5] if name.lower().endswith(".scaf") else name
-    if not stem.strip():
-        return "Enter a name."
-    if stem != stem.strip() or stem.endswith("."):
-        return "A name cannot start or end with a space, or end with a dot."
-    if any(c in stem for c in '<>:"/\\|?*') or any(ord(c) < 32 for c in stem):
-        return 'A name cannot contain < > : " / \\ | ? * or control characters.'
-    if stem.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | \
-            {f"LPT{i}" for i in range(1, 10)}:
-        return "That name is reserved by Windows."
-    if len(stem) > 120:
-        return "That name is too long."
-    return ""
-
-
-def rename_vault_files(old_path: str, new_name: str, report=None) -> str:
-    """Renames a LOCKED vault: the .scaf, its crash-recovery backups (if any)
-    and this device's sync ledger, which is keyed by the vault's path. Returns
-    the new path. Nothing inside the vault changes."""
-    new_name = new_name if new_name.lower().endswith(".scaf") else new_name + ".scaf"
-    new_path = os.path.join(os.path.dirname(os.path.abspath(old_path)), new_name)
-    if same_path(old_path, new_path):
-        return old_path
-    if os.path.exists(new_path) and not same_path(os.path.realpath(old_path), os.path.realpath(new_path)):
-        raise FileExistsError(f"{new_name} already exists in that folder.")
-    if os.path.exists(old_path + ".lock"):
-        raise PermissionError("The vault is still open (its lock file is there). Close every MonoLog "
-                              "window that has it open, then try again.")
-    os.rename(old_path, new_path)
-    moved = []
-    for suffix in [s for s in BACKUP_SIZES] + [s + ".restored" for s in BACKUP_SIZES]:
-        if os.path.exists(old_path + suffix):
-            os.replace(old_path + suffix, new_path + suffix)
-            moved.append(suffix)
-    for old_ledger, new_ledger in ((ledger_path_for(old_path), ledger_path_for(new_path)),
-                                   (legacy_ledger_path(old_path), legacy_ledger_path(new_path))):
-        if os.path.exists(old_ledger) and not os.path.exists(new_ledger):
-            os.replace(old_ledger, new_ledger)
-    return new_path
 
 
 # ---------------------------------------------------------------------------
@@ -1390,6 +1197,7 @@ class VaultController(QObject):
         window.vault.settings_page.set_theme(self._settings["theme"])
         window.apply_ribbon_layout(self._settings["ribbon"])
         self._apply_view_settings()
+        self.updater = Updater(self)
         self.reload_vault_list()
 
     # -- wiring ----------------------------------------------------------------
@@ -1507,6 +1315,9 @@ class VaultController(QObject):
         dlg.exec()
         return dlg.choice == "ok"
 
+    def dialog_open(self) -> bool:
+        return any(d.isVisible() for d in self.w.findChildren(dialogs.SheetDialog))
+
     def ask_yes_no(self, title, message) -> bool:
         """Yes / No, with No as the default button (Enter and Esc both say No)."""
         dlg = dialogs.ChoiceDialog(self.w, title, message, [(None, "No", "secondary"), ("yes", "Yes", "primary")],
@@ -1594,7 +1405,7 @@ class VaultController(QObject):
             self.inform("Delete vault", f"{name} could not be deleted ({msg}). Is it open in another "
                         "program, such as the CLI?", danger=True)
 
-        self.run(delete_vault_files, path, on_done=done, on_error=failed)
+        self.run(delete_vault_files, path, on_done=done, on_error=failed, wants_report=False)
 
     def open_vault_file(self):
         path, _ = QFileDialog.getOpenFileName(self.w, "Open a vault", VAULTS_DIR, "MonoLog vaults (*.scaf)")
@@ -1743,7 +1554,7 @@ class VaultController(QObject):
         def done(peers):
             if self._clone is clone:
                 for p in peers:
-                    p["subtitle"] = "Pairing mode"
+                    p["subtitle"] = p["problem"] or "Pairing mode"
                 clone["dialog"].set_peers(peers)
 
         self.run(scan_peers, clone["worker"], ("PAIR",), on_done=done,
@@ -2175,8 +1986,12 @@ class VaultController(QObject):
             if text and time.monotonic() < until:
                 left.append(text)
         worker = getattr(self.manager, "worker", None)
-        trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
+        devices = worker.peers.get_vault_peers(worker.vault_id) if worker else []
+        trusted = len(devices)
         right = ["!Offline: the network did not start"] if self.network_warning else []
+        outdated = sum(1 for d in devices if worker.discovery.problem_with(d["ml_dsa_hash"]))
+        if outdated:
+            right.append(f"!{outdated} device{'s' if outdated != 1 else ''} can't sync: update needed (see Mesh)")
         if self._defrag is not None and self._defrag["enabled"]:
             when = defrag_text(self._defrag, time.time())
             right.append("Defrag due" if when == "Due now" else "Next defrag " + when[0].lower() + when[1:])
@@ -2961,6 +2776,8 @@ class VaultController(QObject):
         page.set_info({
             "name": os.path.basename(path), "folder": os.path.dirname(path), "size": size,
             "items": f"{files} file{'s' if files != 1 else ''} in {folders} folder{'s' if folders != 1 else ''}",
+            # The time before this one, or this version for a vault it just created.
+            "opened": f"MonoLog {manager.last_opened_with or '0.1.5 or earlier'}",
             "ledger": ledger if os.path.exists(ledger) else "Not written yet: it is created at the first sync",
             "ledger_exists": os.path.exists(ledger),
             "defrag": defrag_text(self._defrag, time.time()) if self._defrag else "",
@@ -3200,7 +3017,9 @@ class VaultController(QObject):
         rows = []
         for peer in self._peers:
             row = dict(peer)
-            if peer["compromised"]:
+            if peer.get("problem"):                 # another sync protocol: no connection is offered
+                row.update(subtitle=peer["problem"], state="Update needed", dot="dot_pending.svg", wrap=True)
+            elif peer["compromised"]:
                 row.update(subtitle="Compromised: connecting wipes its vault", action="sync",
                            action_label="Connect")
             elif peer["trusted"] and peer["paused"]:
@@ -3264,13 +3083,14 @@ class VaultController(QObject):
             for p in worker.peers.get_vault_peers(worker.vault_id):
                 paused = p.get("is_paused") == 1
                 last = int(p.get("last_seen") or 0)
+                problem = worker.discovery.problem_with(p["ml_dsa_hash"])
                 devices.append({
                     "hash": p["ml_dsa_hash"],
                     "name": p.get("nickname") or p.get("device_name") or "Unknown",
                     "type": p.get("device_type") or "Unknown OS",
                     "fingerprint": fingerprint(p["ml_dsa_hash"]),
-                    "state": "Paused" if paused else "Active",
-                    "dot": "dot_pending.svg" if paused else "dot_synced.svg",
+                    "state": "Update needed" if problem else "Paused" if paused else "Active",
+                    "dot": "dot_pending.svg" if problem or paused else "dot_synced.svg", "problem": problem,
                     "last_sync": fmt_time(last) if last else "Never",
                     "paused": paused,
                 })

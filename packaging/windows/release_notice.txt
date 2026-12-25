@@ -29,9 +29,15 @@ Where things go:
   * This device's identity keys: Windows Credential Manager.
   * Sync ledgers: %LOCALAPPDATA%\MonoLog\Ledgers (one per vault).
 
-Uninstalling removes the app and everything it keeps on this computer
-(device keys, settings, log, trusted devices) EXCEPT your vaults (.scaf)
-and their sync ledgers. After reinstalling, pair your devices again.
+Upgrading replaces the app only: your vaults, device keys, trusted devices
+and settings stay, and your devices stay paired.
+
+Uninstalling removes the app and asks whether to also remove what it keeps
+on this computer (device keys, trusted devices, settings, log). Your vaults
+(.scaf) and their sync ledgers are always kept.
+
+MonoLog can look for updates once a day. It asks you first, the first time
+it starts, and nothing is downloaded until you say so.
 
 The first time MonoLog syncs, Windows Firewall may ask whether it may use
 the network. Allow it on private networks so your devices can find each other.

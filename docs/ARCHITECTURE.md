@@ -40,10 +40,11 @@ Behaviour worth knowing:
   file is open, its plaintext is on disk in that folder.
 - **Single writer.** Every change to a vault goes through the backend's `TaSkewer` queue, exactly
   as in the CLI. The GUI never writes vault data itself.
-- **Crash recovery.** If a vault does not open but the password is right, the app checks the
-  crash-recovery backups next to it (`.ahs`, `.als`, `.ams`). It first dry-runs them in memory,
-  and only if the vault then decrypts does it apply them with `VaultIO.rescue_vault()`. The used
+- **Crash recovery.** If a vault does not open but the password is right, `VaultManager.open_vault()`
+  checks the crash-recovery backups next to it (`.ahs`, `.als`, `.ams`). It first dry-runs them in
+  memory, and only if the vault then decrypts does it apply them with `VaultIO.rescue_vault()`. The used
   backups are kept as `*.restored`. A wrong password never triggers a write.
+- **Update check.** Off until the user agrees at the first start. See [Updates](#updates).
 - **Previews.** Image previews are decrypted into memory only, never to disk. The decrypted buffer
   is zeroed after decoding, and the thumbnail is cleared on lock.
 - **Network port.** If port 65432 is taken by another program, the app listens on another port.
@@ -53,7 +54,8 @@ Behaviour worth knowing:
 
 ## Syncing two devices
 
-1. Same version on both, `SV_NODE` unset, and both on the same Wi-Fi. Phone hotspots and guest
+1. Versions that speak the same sync protocol on both (all 0.1.x releases do), `SV_NODE` unset, and both
+   on the same Wi-Fi. Phone hotspots and guest
    networks often isolate clients and block mDNS.
 2. Allow Python (or the packaged MonoLog) through the firewall when the OS asks.
 3. On the device that has the vault: turn on **Pairing Mode**.
@@ -77,8 +79,11 @@ $env:SV_NODE = "2"; python -m monolog.cli    # listens on 65433, separate identi
 ```bash
 pip install -r requirements-dev.txt          # PyInstaller and Pillow
 winget install JRSoftware.InnoSetup          # Windows only, for the installer
-python packaging/build.py                    # --no-installer to skip the Setup.exe
+python packaging/build.py --no-site          # --no-installer to skip the Setup.exe
 ```
+
+Without `--no-site` it is a release build: it needs a release key in `src/monolog/release_key.py` (see
+[Updates](#updates)) and copies the files into the website repository next to this one.
 
 This builds a standalone app with PyInstaller into `dist/windows`, `dist/linux` or `dist/macos`
 (plus a zip or tar.gz). On Windows it then wraps that folder with Inno Setup
@@ -96,6 +101,30 @@ writes `SHA256SUMS.txt`.
   for Local Network permission, which sync needs.
 
 The version number lives in one place, `src/monolog/__init__.py`.
+
+**Setup** (`packaging/windows/monolog.iss`) upgrades in place: it replaces the program folder and never runs
+the old uninstaller, so what the app keeps on the device stays. The uninstaller asks about that data and
+runs `MonoLog.exe --purge-local-data` or, to remove only temporary leftovers, `--purge-temp-data`
+(`monolog/cleanup.py`). To try Setup out next to an installed copy, compile it with another `AppGuid` and
+`AppName`.
+
+### Updates
+
+`monolog/updates.py` fetches `latest.json` and `latest.json.sig` from the website and checks the ML-DSA-65
+signature over the exact bytes of `latest.json`, with a fixed prefix so that no other signature can pass
+for it, against the public key in `monolog/release_key.py`. Nothing unsigned is parsed. The installer must
+match the size and SHA-256 in the signed file, once after downloading and again right before it starts, with
+`/UPGRADE=1`. Requests go over HTTPS only and do not name the app's version: the comparison is made on
+the device. A build without a public key never connects. The check cannot notice a server that keeps
+serving old update information; it never offers a version that is not newer than the running one.
+
+`gui/updating.py` asks and shows; the portable zip, source checkouts, Linux and macOS get a link to the
+download page instead of an installer.
+
+```bash
+python packaging/release.py newkey <key file>                  # once; the private key stays out of the repository
+python packaging/release.py sign <key file> --summary "..."    # each release, after build.py
+```
 
 ---
 
@@ -134,8 +163,21 @@ The version number lives in one place, `src/monolog/__init__.py`.
 Bytes 0   - 22    Zone 0  Header     "SCAF" magic, version (major/minor/patch), 16-byte KDF salt
 Bytes 23  - 82    Zone 1  Lockbox    12-byte IV + 48-byte AES-GCM wrapped DEK
 Bytes 83  - 126   Zone 2  Pointer    Encrypted (offset, length) of the metadata map
-Bytes 127 - EOF   Zone 3  Stream     Encrypted file chunks, then the encrypted metadata map
+Bytes 127 - EOF   Zone 3  Stream     Encrypted file chunks, then the encrypted metadata map and version note
 ```
+
+The version belongs to the format, not to the app (`monolog/vaultformat.py`; it is 0.1.0). It is checked
+before any password work: a vault with a newer major or minor number is refused unchanged, a newer patch
+number still opens. A newer MonoLog always opens older vaults (`tests/data/old_vaults` holds files made by
+earlier versions, to keep it so); 1.0.0 is the number private pre-release copies wrote for the same layout,
+and is never used again. A format change will come with an upgrade task that runs through the TaSkewer queue.
+
+The version note is 44 bytes (IV, content, tag; encrypted with the DEK) right behind the live map: the
+MonoLog version that last opened the vault. Opening a vault queues `LOCAL_STAMP`, and every new map brings
+the note along. The map pointer does not count it, so releases up to 0.1.5 skip it, and a vault without one
+was last saved by such a release. It is information only; what can be opened depends on the format version.
+The same idea is the rule for later additions: add what older versions skip, and raise the major or minor
+number only when that is impossible.
 
 The KEK (from your two secrets) only unwraps the DEK in Zone 1. The DEK encrypts everything else:
 chunks, the metadata map, the pointer and the sync ledger. Changing the password re-wraps the DEK
@@ -143,7 +185,7 @@ and touches nothing else.
 
 Before rewriting Zones 0, 1 or 2, `VaultIO` saves the old bytes to a sidecar next to the vault
 (`.ahs`, `.als`, `.ams`) and deletes it after the write is fsynced. `VaultIO.rescue_vault()`
-restores them. The CLI never calls it; the desktop app does, as described above.
+restores them, as described under *Crash recovery* above.
 
 ### Metadata
 
@@ -164,6 +206,9 @@ restores them. The CLI never calls it; the desktop app does, as described above.
 | `monolog.daemons` | `TaSkewer` (single-writer task queue), `SyncLedger`, `AutoSyncDaemon`, `Defragmentation` |
 | `monolog.network` | `NetworkWorker` (pairing, clone, sync), mDNS discovery, transport framing, trusted-devices database |
 
+Next to the packages: `vaultformat` (the `.scaf` format's version), `updates` and `release_key` (the update
+check), `cleanup` (uninstalling), `secure_erase` and `paths`.
+
 All vault mutations are pushed onto **TaSkewer**, one background thread that serialises writes
 against the vault's I/O lock. Local operations use the `Q1xxx` / `Q3xxx` opcodes, and network
 writes use `Q2xxx` (see `src/monolog/system/opcodes.py`).
@@ -175,7 +220,9 @@ and payload travel inside AES-256-GCM. The opcodes are documented in `src/monolo
 the full reference is `docs/guidebooks/Network-Specification-v4.0.txt`.
 
 1. **Discovery.** Devices advertise `_monolog-sync._tcp` (and `_monolog-pair._tcp` in Pairing
-   Mode) with their identity hash and port.
+   Mode) with their identity hash, port, sync protocol number and app version. A device with another
+   protocol number is not contacted. The record is not authenticated, so this is a hint for people, not a
+   security check.
 2. **Liveness.** The client sends `PING` with random bytes and the server echoes them in `PONG`.
 3. **Trusted device → sync.** The two sides exchange signed nonces (ML-DSA) and agree a session key
    with ML-KEM. Each proves it holds the same vault, then they swap encrypted ledgers. An auditor
@@ -220,13 +267,14 @@ THIRD_PARTY_NOTICES.md       Licenses of everything bundled in the app (generate
 SECURITY.md                  Reporting vulnerabilities, known issues, Python memory limitations
 CONTRIBUTING.md              How to help (no outside pull requests during the alpha releases)
 src/monolog/                 The Python package (what gets installed and packaged)
-  __init__.py                Version and app title (the single source for both)
+  __init__.py                Version, sync protocol number and app title (the single source for all three)
   __main__.py                `python -m monolog` starts the desktop app
   paths.py                   Where working files live (repo root, ~/MonoLog or MONOLOG_HOME)
   cli.py                     Command-line app
   crypto_core/ daemons/ network/ orchestrator/ system/ vaultmap/   Backend (see Architecture)
   gui/                       Desktop app (PySide6); gui/assets/ holds icons, fonts and the logo
-packaging/                   PyInstaller spec, launcher, build script, third_party_notices.py
+packaging/                   PyInstaller spec, launcher, build script, release key and signing (release.py),
+                             third_party_notices.py
   windows/                   Inno Setup installer script and the notice it shows
   licenses/                  GPL/LGPL/MPL and liboqs texts the notices generator needs
 legacy/                      Earlier CLIs (app.py, app2.py, app3.py), kept for reference

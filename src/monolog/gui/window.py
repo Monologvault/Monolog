@@ -1684,16 +1684,17 @@ class PeerRow(QFrame):
     def __init__(self, peer: dict, parent=None):
         super().__init__(parent)
         self.setObjectName("peerRow")
-        self.setFixedHeight(52)
+        wrap = bool(peer.get("wrap"))          # a sentence instead of a word: as tall as it needs
+        self.setMinimumHeight(52) if wrap else self.setFixedHeight(52)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(13, 7, 23, 7)
         lay.setSpacing(8)
         text = QVBoxLayout()
         text.setSpacing(3)
         text.addWidget(Label(f"{peer['name']} [{peer['short_hash']}]", "peerName"))
-        text.addWidget(Label(peer["subtitle"], "peerSub"))
-        lay.addLayout(text)
-        lay.addStretch(1)
+        text.addWidget(Label(peer["subtitle"], "peerSub", wrap=wrap))
+        lay.addLayout(text, 1 if wrap else 0)
+        lay.addStretch(0 if wrap else 1)
         if peer.get("busy"):
             lay.addWidget(Label(peer["busy"], "peerState"))
         elif peer.get("action"):
@@ -1839,6 +1840,7 @@ class MeshView(QFrame):
             item = QTreeWidgetItem([device["name"], device["fingerprint"], device["state"], device["last_sync"], ""])
             item.setData(2, ROLE_DOT, device["dot"])
             item.setToolTip(0, f"{device['name']} ({device['type']})")
+            item.setToolTip(2, device.get("problem", ""))
             self.table.addTopLevelItem(item)
             cell = QWidget()
             hl = QHBoxLayout(cell)

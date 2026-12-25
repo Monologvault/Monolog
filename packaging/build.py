@@ -312,9 +312,23 @@ def check_release_terms():
                  f"changed) before building {VERSION_LABEL}.")
 
 
+def check_release_key():
+    """A released copy only accepts updates signed with the key built into it. Released without
+    one it could never be told about the next version."""
+    from monolog import updates
+    if not updates.available():
+        sys.exit("src/monolog/release_key.py holds no release key, so this build could never check for updates.\n"
+                 "Make the key once with 'python packaging/release.py newkey <key file>', or build with --no-site "
+                 "to try things out.")
+
+
 def main():
-    check_release_terms()
     want_installer = TAG == "windows" and "--no-installer" not in sys.argv[1:]
+    # A Windows build without its installer is a test build, not a release.
+    release = "--no-site" not in sys.argv[1:] and (want_installer or TAG != "windows")
+    check_release_terms()
+    if release:
+        check_release_key()
     liboqs = find_liboqs()
     icon = make_icon()
     env = {"MONOLOG_ROOT": ROOT, "MONOLOG_LIBOQS": liboqs, "MONOLOG_ICON": icon, "MONOLOG_VERSION": VERSION,
@@ -348,9 +362,11 @@ def main():
         print(f"[build] installer: {downloads[-1]}")
     sums = checksums(downloads)
     print(f"[build] checksums: {sums}")
-    # A Windows build without its installer is a test build, not a release.
-    if "--no-site" not in sys.argv[1:] and (want_installer or TAG != "windows"):
+    if release:
         copy_to_site(downloads, sums)
+        if TAG == "windows":
+            print("[build] website: then sign the update information: "
+                  "python packaging/release.py sign <key file> --summary \"...\"")
 
 
 if __name__ == "__main__":

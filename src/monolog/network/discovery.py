@@ -1,10 +1,47 @@
 from zeroconf import Zeroconf, ServiceInfo, ServiceBrowser, ServiceListener
+import re
 import socket
+from monolog import PROTOCOL_VERSION, __version__
 from monolog.crypto_core import hashing
 import time
 
 SYNC_SERVICE = "_monolog-sync._tcp.local."
 PAIR_SERVICE = "_monolog-pair._tcp.local."
+
+# What a beacon says besides the identity hash. Every later release must keep
+# these two names and the service types above, or older ones can't warn about it.
+PROTOCOL_FIELD = b"PROTOCOL"
+VERSION_FIELD = b"APP-VERSION"
+
+
+def sync_problem(data: dict) -> str:
+    """'' if this device can sync with the one in data (an entry of
+    discovered_vaults), else a sentence saying which device to update.
+
+    A hint, not a security check: beacons are not signed. It keeps two
+    incompatible releases from trying, it does not make a connection safe.
+    """
+    theirs = (data or {}).get("protocol", 1)
+    if theirs == PROTOCOL_VERSION:
+        return ""
+    version = (data or {}).get("version") or ""
+    if theirs > PROTOCOL_VERSION:
+        return (f"It runs a newer MonoLog{' ' + version if version else ''}, which can't sync with this one "
+                f"({__version__}). Update MonoLog on this device.")
+    return (f"It runs an older MonoLog{' ' + version if version else ''}, which can't sync with this one "
+            f"({__version__}). Update MonoLog on that device.")
+
+
+def _read_version(properties: dict) -> dict:
+    """{"protocol", "version"} from a beacon's TXT record. 0.1.5 and older send
+    neither: protocol 1, version "". Anyone on the network can send a beacon, so
+    only plain numbers are accepted."""
+    def text(field):
+        return (properties.get(field) or b"").decode("ascii", "replace")
+    protocol, version = text(PROTOCOL_FIELD), text(VERSION_FIELD)
+    return {"protocol": int(protocol) if re.fullmatch(r"[1-9][0-9]{0,3}", protocol) else 1,
+            "version": version if re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,4}){1,3}", version) else ""}
+
 
 class DesktopDiscover(ServiceListener):
     def __init__(self):
@@ -54,7 +91,11 @@ class DesktopDiscover(ServiceListener):
             name = f"{broadcaster_device}.{service_type}",
             addresses = [socket.inet_aton(local_ip)],
             port = self.my_port,
-            properties = {b"ML-DSA-HASH" : self.mdns_safe_hash_str.encode('utf-8')}, 
+            properties = {
+                b"ML-DSA-HASH" : self.mdns_safe_hash_str.encode('utf-8'),
+                PROTOCOL_FIELD : str(PROTOCOL_VERSION).encode('ascii'),
+                VERSION_FIELD : __version__.encode('ascii'),
+            },
             server = f"{broadcaster_device}.local."
         )
 
@@ -114,6 +155,16 @@ class DesktopDiscover(ServiceListener):
             
         return filtered_vaults
     
+    def problem_with(self, peer_hash: bytes) -> str:
+        """sync_problem() for a device by its identity hash; '' if it is not online."""
+        wanted = hashing.hash_convert_str(peer_hash)
+        for data in list(self.discovered_vaults.values()):
+            if data.get("ML-DSA-HASH") == wanted:
+                problem = sync_problem(data)
+                if problem:
+                    return problem
+        return ""
+
     def add_service(self, zc, type_, name):
 
 
@@ -136,7 +187,8 @@ class DesktopDiscover(ServiceListener):
             "ip": discovered_ip,
             "port": info.port,
             "ML-DSA-HASH": extracted_hash_str,
-            "mode": beacon_mode
+            "mode": beacon_mode,
+            **_read_version(info.properties)
         }
 
         listener = getattr(self, "on_sync_peer", None)

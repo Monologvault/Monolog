@@ -113,3 +113,22 @@ def test_wrong_password_then_the_right_one(vault):
         m.unlock_hash("wrong", PIN)
     m.release_without_saving()
     assert count(vault) == 1
+
+
+def test_a_file_can_be_deleted_again_right_after_restoring_it(vault):
+    """M13: within one second, both deletions got the same version timestamp."""
+    m = reopen(vault)
+    (uuid, v_ts), = m.vaultdb.get_active_files()
+    for _ in range(3):                                     # far quicker than a second
+        assert m.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts).exception() is None
+        deleted = max(row["v_ts"] for row in m.vaultdb.get_complete_meta())
+        assert m.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=uuid, active_v_ts=0,
+                             archived_v_ts=deleted).exception() is None
+        (uuid, v_ts), = m.vaultdb.get_active_files()
+    out = bytearray()
+    m.decrypt_file(uuid, v_ts, out.extend)
+    assert out == b"hello"
+    assert {(r["uuid"], r["v_ts"]) for r in m.vaultdb.get_complete_meta() if m.hashmap.get_meta(r["uuid"], r["v_ts"])} \
+        == {(r["uuid"], r["v_ts"]) for r in m.vaultdb.get_complete_meta()}       # the two maps agree
+    close(m)
+    assert count(vault) == 1

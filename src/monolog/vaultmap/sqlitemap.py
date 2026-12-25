@@ -1,7 +1,6 @@
 import sqlite3
 import os
 import struct
-import time
 
 class PathTooLongError(ValueError):
     pass
@@ -206,13 +205,6 @@ class VaultDatabase:
         ''', (self.SYNC_FULL,)).fetchall()
         return [dict(row) for row in rows]
 
-    def get_files_in_folder(self, folder_path: str):
-        if not folder_path.endswith('/'):
-            folder_path += '/'
-        query = 'SELECT uuid, v_ts, filename, size_bytes, created_at FROM files WHERE parent_folder = ? AND is_active = 1'
-        self.cursor.execute(query, (folder_path,))
-        return [dict(row) for row in self.cursor.fetchall()]
-    
     def delete_file(self, uuid: bytes, v_ts: int, delete_timestamp: int):
         current_meta = self.get_meta(uuid, v_ts)
         if not current_meta: return
@@ -240,26 +232,6 @@ class VaultDatabase:
         
         return [(row['uuid'], row['v_ts']) for row in self.cursor.fetchall()]
     
-    def restore_file(self, uuid: bytes, v_ts: int, timestamp_search: int): 
-        current_meta = self.get_meta(uuid, v_ts)
-        if not current_meta: return
-        
-        delete_path = current_meta['virtual_path']
-        suffix = f".del_{timestamp_search}"
-        
-        if delete_path.endswith(suffix):
-            base_virtual_path = delete_path[:-len(suffix)]
-            safe_virtual_path = self.assign_name(base_virtual_path)
-            safe_filename = os.path.basename(safe_virtual_path)
-            
-            new_v_ts = int(time.time())
-            
-            query = '''UPDATE files 
-                       SET virtual_path = ?, filename = ?, is_active = 1, v_ts = ? 
-                       WHERE uuid = ? AND v_ts = ?'''
-            self.cursor.execute(query, (safe_virtual_path, safe_filename, new_v_ts, uuid, v_ts))
-            self.db.commit()
-        
     @staticmethod
     def file_extension(virtual_path: str) -> str:
         """The extension of the file name at the end of a path, split the way

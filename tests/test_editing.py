@@ -62,14 +62,13 @@ def test_copy_makes_an_independent_file(m):
 
 
 def test_copy_decrypts_to_the_same_bytes(m):
-    from monolog.gui.controller import decrypt_to
     a = uuid_at(m, "/docs/a.txt")
     ((_s, _t, new),), _errors = editing.run_copies(m, [(a, "/a2.txt")])
     with m.io_lock:
         active = dict(m.vaultdb.get_active_files())
     original, copy = bytearray(), bytearray()
-    decrypt_to(m, a, active[a], original.extend)
-    decrypt_to(m, new, active[new], copy.extend)
+    m.decrypt_file(a, active[a], original.extend)
+    m.decrypt_file(new, active[new], copy.extend)
     assert bytes(copy) == bytes(original) == b"a.txt" * 200
 
 

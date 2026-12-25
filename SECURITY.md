@@ -6,7 +6,7 @@
 > MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
 >
-> This file describes **MonoLog Vault 0.1.5 (Alpha)**. The known issues of every release,
+> This file describes **MonoLog Vault 0.1.6 (Alpha)**. The known issues of every release,
 > including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
@@ -49,8 +49,8 @@ change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.5 (Alpha), the latest release | Yes |
-| 0.1.4 (Alpha) and anything older | No: please update |
+| 0.1.6 (Alpha), the latest release | Yes |
+| 0.1.5 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -73,10 +73,13 @@ change between releases.
 
 ## Known issues
 
-These are open in 0.1.5 (Alpha), as they were in 0.1.4. Two issues of 0.1.3 were fixed in 0.1.4 and are no longer listed here: **L6**
-(locking could drop queued vault tasks, and auto-sync could start twice) and **L11** (turning Pairing Mode
-off did not stop the device announcing it). Both stay listed for the older versions on
-[monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
+These are open in 0.1.6 (Alpha). Issues that were fixed are no longer listed here:
+- **In 0.1.6:** **M12** (trust was not saved after cloning onto a fresh device) and **M13** (deleting a file
+  again within a second of restoring it failed half-way).
+- **In 0.1.4:** **L6** (locking could drop queued vault tasks, and auto-sync could start twice) and **L11**
+  (turning Pairing Mode off did not stop the device announcing it).
+
+They stay listed for the older versions on [monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
 and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
 - **Observed** means it happened in our tests.
 - **Possible** means it is present in the code but has not been exercised.
@@ -86,8 +89,8 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 
 | # | Issue | Seen |
 |---|---|---|
-| C1 | **One identity key signs everything, with no domain separation.** An unknown device can obtain signatures that are also valid in other protocol messages, including the remote-wipe command. | Possible |
-| C2 | **The remote-wipe command is accepted before the connection is authenticated.** It is checked against every paired device of every vault, including devices already marked compromised. Together with C1, this can let an attacker destroy a vault remotely. | Possible |
+| C1 | **One identity key signs everything, with no domain separation.** An unknown device can obtain signatures that are also valid in other protocol messages, including the remote-wipe command. | Observed |
+| C2 | **The remote-wipe command is accepted before the connection is authenticated.** It is checked against every paired device of every vault, including devices already marked compromised. Together with C1, this can let an attacker destroy a vault remotely. | Observed |
 | C3 | **The pairing PIN does not cover the key exchange that follows it.** A device in the middle of the local network can pass the PIN check and still receive the cloned vault and its data key. | Possible |
 
 ### High
@@ -110,7 +113,7 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 | M1 | **The trusted-devices database is unencrypted and unauthenticated, in the temp folder.** On Linux that folder is shared, and on any system temp cleaners can delete it. | Possible |
 | M2 | **Plaintext Ghost Mode copies.** A file opened in Ghost Mode is decrypted to a real file so that other apps can open it. MonoLog overwrites it with zeros, flushes it to the drive and deletes it afterwards. That erases it on a hard disk, but not reliably on SSDs, copy-on-write filesystems, snapshots or cloud-synced folders (see [Erasing files](#erasing-files)). The temporary files written during clone and re-key hold only ciphertext. | Observed (by design) |
 | M3 | **The device keeps advertising "pairable" on the network after Pairing Mode is turned off.** | Observed |
-| M4 | **Network discovery broadcasts the computer's hostname, a stable device identifier and the port** to everyone on the network, including public Wi-Fi. | Observed |
+| M4 | **Network discovery broadcasts the computer's hostname, a stable device identifier, the port and, since 0.1.6, its MonoLog version** to everyone on the network, including public Wi-Fi. | Observed |
 | M5 | **The listening port can be taken over or blocked by other software.** | Observed (mitigated in GUI) |
 | M6 | **Before authentication, a peer can make the app allocate up to 16 MB per message.** One idle connection can also block legitimate syncs. | Possible |
 | M7 | **Network errors print full tracebacks** to the console and logs. | Observed |
@@ -118,8 +121,6 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 | M9 | **No rollback protection.** An older copy of a vault can be swapped back in unnoticed. | Possible |
 | M10 | **The device's private key in the OS keyring is readable by any program running as the same user.** | Possible |
 | M11 | **A clone can abort because of a console encoding error.** | Observed earlier (mitigated in GUI) |
-| M12 | **Trust is not saved after cloning onto a fresh device.** | Observed earlier (mitigated in GUI) |
-| M13 | **Deleting a file again within a second of restoring it fails, and leaves the vault's two maps out of step.** Version timestamps are whole seconds. If one file is deleted, restored and deleted again within the same second, the second delete stops with a database error and the file stays in place. Before the error, the chunk map has already been changed to point the earlier deleted version at the restored copy. Restore copies the same encrypted chunks, so the contents match, but the two maps no longer agree. | Observed |
 
 ### Low
 
@@ -139,10 +140,11 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.5). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
-| D2 | **No automatic updates.** Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes reach you only when a new MonoLog release is installed. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.6). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D2 | **Updates are not installed automatically.** Since 0.1.6 the desktop app can tell you about a new release if you agree. Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes still reach you only when you install a new release. |
 | D3 | **The bundled liboqs is built locally, not in a public build pipeline.** Every release so far ships an `oqs.dll` built from the official liboqs 0.15.0 source (tag 0.15.0, commit 97f6b86b). The copy of the source on the build machine was at 0.14.0 for a while, which made the DLL's origin look unclear; it was checked and corrected for 0.1.3. Until releases are built in CI against a pinned liboqs, you have to trust the build machine. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |
+| D5 | **One release key signs every update.** Whoever gets that key and its passphrase, and can change the website, could offer a malicious update. Installed copies cannot revoke it. |
 
 ### Already in git history
 

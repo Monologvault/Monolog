@@ -5,7 +5,6 @@ Every change to the vault goes through the TaSkewer queue, exactly as in the app
 import hashlib
 import os
 import shutil
-import time
 
 import pytest
 
@@ -43,7 +42,9 @@ def active(m):
 
 @pytest.fixture
 def vault(tmp_path, ledger_dir):
-    """A vault with four files: one edited, one renamed, one deleted, one untouched."""
+    """A vault with four files: one edited, one renamed, one deleted, one untouched.
+
+    All within a second or two: each change still gets a newer timestamp than the last."""
     path = tmp_path / "Vaults" / "Test.scaf"
     path.parent.mkdir()
     m = VaultManager(str(path))
@@ -58,12 +59,9 @@ def vault(tmp_path, ledger_dir):
         sources.append(src)
         run(m, LocalOpcodes.LOCAL_INGEST, source_path=str(src), virtual_path=f"/{src.name}")
     uuids = list(active(m))
-    time.sleep(1.1)
     run(m, LocalOpcodes.LOCAL_INGEST, source_path=str(sources[0]), virtual_path=None,
         existing_uuid=uuids[0], existing_v_ts=active(m)[uuids[0]])
-    time.sleep(1.1)
     run(m, LocalOpcodes.LOCAL_RENAME, uuid=uuids[1], v_ts=active(m)[uuids[1]], new_virtual_path="/renamed.txt")
-    time.sleep(1.1)
     run(m, LocalOpcodes.LOCAL_DELETE, uuid=uuids[2], v_ts=active(m)[uuids[2]])
     live = {u: list(s) for u, s in m.ledger.ledger.items()}
     with m.io_lock:
@@ -128,7 +126,7 @@ def test_new_vault_at_same_path_starts_empty(vault):
 
 
 def _ghost_session(m, uuid, v_ts, tmp_path):
-    """A Ghost Mode copy of one file, as gui/controller.open_ghost makes it (without launching an app)."""
+    """A Ghost Mode copy of one file, as VaultManager.checkout_file makes it (without launching an app)."""
     ghost_io = GhostFileIO()
     path = ghost_io.create_ghost_path("note.txt")
     with m.io_lock:
@@ -151,7 +149,6 @@ def test_ghost_edit_detects_same_size_change(vault, tmp_path, edit):
             with open(path, "wb") as f:
                 f.write(data)
             os.utime(path, (mtime, mtime))                   # and the same modification time
-        time.sleep(1.1)
         run(m, LocalOpcodes.LOCAL_EDIT, ghost_filepath=path, original_hash=digest, original_mtime=mtime,
             original_size=size, uuid=uuid, active_v_ts=v_ts, ghost_io=ghost_io)
         assert (active(m)[uuid] != v_ts) is edit

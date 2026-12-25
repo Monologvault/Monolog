@@ -11,13 +11,18 @@
 ;   * registers an uninstaller under Settings > Apps.
 ; It does not touch PATH: MonoLog is a window app, nothing runs it from a terminal.
 ;
-; If MonoLog is already installed, Setup does not install over it. It offers:
-; Close (quit Setup), Uninstall (run the installed uninstaller), or Report a
-; problem (opens the Contact page on monologvault.org).
+; If MonoLog is already installed, Setup asks what to do: Upgrade (or Reinstall),
+; Uninstall, Report a problem (opens the Contact page on monologvault.org) or
+; Close. Upgrading replaces the program files only. The old uninstaller is not
+; run, so the device identity, trusted devices and settings stay, whichever
+; version was installed before. Setup never installs over a newer version.
+; The app's own update (monolog/updates.py) starts Setup with /UPGRADE=1: the
+; user has already said yes there, so the question is skipped.
 ;
-; Uninstalling removes everything MonoLog keeps on this device except vaults
-; (.scaf) and their sync ledgers: it runs "MonoLog.exe --purge-local-data"
-; (monolog/cleanup.py) first, then deletes the program folder.
+; Uninstalling asks whether to also remove what MonoLog keeps on this device
+; (identity, trusted devices, settings, log); the default is to keep it. Vaults
+; (.scaf) and their sync ledgers always stay. A silent uninstall keeps it too,
+; unless it is started with /PURGE=1. monolog/cleanup.py does the removing.
 #ifndef ReportUrl
   #define ReportUrl "https://monologvault.org/contact/#report"
 #endif
@@ -29,7 +34,7 @@
   #error "Run packaging/build.py: it passes /DSourceDir and the other settings."
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.5"
+  #define AppVersion "0.1.6"
 #endif
 ; "0.1.1 (Alpha)": how the version is written everywhere people see it.
 #ifndef VersionLabel
@@ -42,16 +47,22 @@
 #ifndef AppTitle
   #define AppTitle "MonoLog Vault (Alpha)"
 #endif
-#define AppName "MonoLog"
+; AppName and AppGuid are only ever changed to try Setup out next to a real copy.
+#ifndef AppName
+  #define AppName "MonoLog"
+#endif
 #define AppExe "MonoLog.exe"
+; AppGuid identifies this app across versions: never change it, or upgrades
+; would install side by side instead of replacing the old version.
+#ifndef AppGuid
+  #define AppGuid "62E70633-B6DB-4BA8-9533-CE9C461C56A3"
+#endif
 ; Must match APP_ID in src/monolog/gui/main.py so a pinned taskbar icon and the
 ; running window are treated as the same app.
 #define AppUserModelID "MonoLog.Vault.GUI"
 
 [Setup]
-; AppId identifies this app across versions: never change it, or upgrades
-; would install side by side instead of replacing the old version.
-AppId={{62E70633-B6DB-4BA8-9533-CE9C461C56A3}
+AppId={{{#AppGuid}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName=MonoLog Vault {#VersionLabel}
@@ -137,41 +148,85 @@ Type: filesandordirs; Name: "{app}"
 
 [Code]
 const
-  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{62E70633-B6DB-4BA8-9533-CE9C461C56A3}_is1';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1';
 
-// The installed copy's uninstaller, or '' if MonoLog is not installed. An
-// entry whose uninstaller no longer exists (its drive is gone) counts as not
-// installed, so Setup can install a fresh copy over the stale record.
-function InstalledUninstaller(): String;
+// The installed copy's uninstaller and version, or False if MonoLog is not
+// installed. An entry whose uninstaller no longer exists (its drive is gone)
+// counts as not installed, so Setup can install a fresh copy over the stale
+// record.
+function FindInstalled(var Uninstaller, Version: String): Boolean;
 var
-  Cmd: String;
+  Root: Integer;
 begin
-  Result := '';
-  if not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Cmd) then
-    if not RegQueryStringValue(HKLM, UninstallKey, 'UninstallString', Cmd) then
+  Result := False;
+  Version := '';
+  Root := HKCU;
+  if not RegQueryStringValue(Root, UninstallKey, 'UninstallString', Uninstaller) then
+  begin
+    Root := HKLM;
+    if not RegQueryStringValue(Root, UninstallKey, 'UninstallString', Uninstaller) then
       exit;
-  Cmd := RemoveQuotes(Cmd);
-  if FileExists(Cmd) then
-    Result := Cmd;
+  end;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  RegQueryStringValue(Root, UninstallKey, 'DisplayVersion', Version);
+  Result := FileExists(Uninstaller);
+end;
+
+// The installed version against this Setup's: below 0 = older, 0 = the same,
+// above 0 = newer. A version that cannot be read counts as older.
+function CompareInstalled(Version: String): Integer;
+var
+  Installed, Ours: Int64;
+begin
+  Result := -1;
+  if StrToVersion(Version, Installed) and StrToVersion('{#AppVersion}', Ours) then
+    Result := ComparePackedVersion(Installed, Ours);
 end;
 
 // What the "already installed" window returns. Close uses mrCancel, which is
 // also what Esc and the title-bar X produce, so every way of dismissing the
-// window means Close. The other two use values no built-in action produces:
-// with 1/2/3, closing the window (mrCancel = 2) would have started Uninstall.
+// window means Close. The others use values no built-in action produces: with
+// 1/2/3, closing the window (mrCancel = 2) would have started Uninstall.
 const
   ChoiceClose = mrCancel;
   ChoiceUninstall = 101;
   ChoiceReport = 102;
+  ChoiceUpgrade = 103;
 
-function AskWhatToDo(): Integer;
+// One of the window's buttons, right of the one before it.
+function AddChoice(Form: TSetupForm; Position: Integer; Caption: String; Choice: Integer): TNewButton;
+begin
+  Result := TNewButton.Create(Form);
+  Result.Parent := Form;
+  Result.Caption := Caption;
+  Result.ModalResult := Choice;
+  Result.SetBounds(ScaleX(16) + Position * ScaleX(135), Form.ClientHeight - ScaleY(40), ScaleX(125), ScaleY(26));
+end;
+
+function AskWhatToDo(Version: String): Integer;
 var
   Form: TSetupForm;
   Msg: TNewStaticText;
-  BtnClose, BtnUninstall, BtnReport: TNewButton;
-  W: Integer;
+  BtnClose, BtnUpgrade: TNewButton;
+  Order, Position: Integer;
+  Text: String;
 begin
-  Form := CreateCustomForm(ScaleX(440), ScaleY(130), False, True);
+  Order := CompareInstalled(Version);
+  if Order > 0 then
+    Text := 'A newer version, ' + Version + ', is installed on this computer. This Setup has {#VersionLabel}. ' +
+      'It is not installed over a newer one, because an older version may not open vaults a newer one has saved.' + #13#10#13#10 +
+      'To go back anyway, uninstall the newer version first.'
+  else
+  begin
+    if Order = 0 then
+      Text := '{#VersionLabel} is already installed on this computer.' + #13#10#13#10 + 'Reinstall replaces the program files.'
+    else
+      Text := 'Version ' + Version + ' is installed on this computer. This Setup has {#VersionLabel}.' + #13#10#13#10 +
+        'Upgrade replaces the program files.';
+    Text := Text + ' Your vaults, this device''s identity, trusted devices and settings are kept, so your devices stay paired.';
+  end;
+
+  Form := CreateCustomForm(ScaleX(562), ScaleY(140), False, True);
   try
     Form.Caption := '{#AppName} is already installed';
     Msg := TNewStaticText.Create(Form);
@@ -181,34 +236,30 @@ begin
     Msg.Width := Form.ClientWidth - ScaleX(32);
     Msg.AutoSize := False;
     Msg.WordWrap := True;
-    Msg.Height := ScaleY(60);
-    Msg.Caption := '{#AppTitle} is already installed on this computer.' + #13#10#13#10 +
-      'Choose Uninstall to remove it (your vaults and their sync ledgers are kept), ' +
-      'Report a problem to open the MonoLog Vault contact page, or Close to leave it as it is.';
+    Msg.Height := ScaleY(75);
+    Msg.Caption := Text;
 
-    W := ScaleX(130);
-    BtnClose := TNewButton.Create(Form);
-    BtnClose.Parent := Form;
-    BtnClose.Caption := 'Close';
-    BtnClose.ModalResult := ChoiceClose;
+    Position := 0;
+    if Order <= 0 then
+    begin
+      BtnUpgrade := AddChoice(Form, 0, 'Upgrade', ChoiceUpgrade);
+      if Order = 0 then
+        BtnUpgrade.Caption := 'Reinstall';
+      BtnUpgrade.Default := True;
+      Position := 1;
+    end;
+    AddChoice(Form, Position, 'Uninstall', ChoiceUninstall);
+    AddChoice(Form, Position + 1, 'Report a problem', ChoiceReport);
+    BtnClose := AddChoice(Form, Position + 2, 'Close', ChoiceClose);
     BtnClose.Cancel := True;
-    BtnClose.Default := True;
-    BtnClose.SetBounds(ScaleX(16), Form.ClientHeight - ScaleY(40), W, ScaleY(26));
-
-    BtnUninstall := TNewButton.Create(Form);
-    BtnUninstall.Parent := Form;
-    BtnUninstall.Caption := 'Uninstall';
-    BtnUninstall.ModalResult := ChoiceUninstall;
-    BtnUninstall.SetBounds(BtnClose.Left + W + ScaleX(10), BtnClose.Top, W, ScaleY(26));
-
-    BtnReport := TNewButton.Create(Form);
-    BtnReport.Parent := Form;
-    BtnReport.Caption := 'Report a problem';
-    BtnReport.ModalResult := ChoiceReport;
-    BtnReport.SetBounds(BtnUninstall.Left + W + ScaleX(10), BtnClose.Top, W, ScaleY(26));
+    if Order > 0 then
+    begin
+      BtnClose.Default := True;
+      Form.ActiveControl := BtnClose;      // or Enter would press the first button, Uninstall
+    end;
 
     Result := Form.ShowModal();
-    if (Result <> ChoiceUninstall) and (Result <> ChoiceReport) then
+    if (Result < ChoiceUninstall) or (Result > ChoiceUpgrade) then
       Result := ChoiceClose;
   finally
     Form.Free();
@@ -217,17 +268,28 @@ end;
 
 function InitializeSetup(): Boolean;
 var
-  Uninstaller: String;
+  Uninstaller, Version: String;
   Code: Integer;
 begin
   Result := True;
-  Uninstaller := InstalledUninstaller();
-  // Silent installs (scripts, IT tools) keep upgrading in place.
-  if (Uninstaller = '') or WizardSilent() then
+  if not FindInstalled(Uninstaller, Version) then
     exit;
+  Log('Installed version: ' + Version);
+  // Silent installs (scripts, IT tools) and the app's own update upgrade in
+  // place without asking, but never replace a newer version either.
+  if WizardSilent() or (ExpandConstant('{param:UPGRADE|0}') = '1') then
+    if CompareInstalled(Version) <= 0 then
+      exit
+    else if WizardSilent() then
+    begin
+      Log('A newer version is installed; not replacing it.');
+      Result := False;
+      exit;
+    end;
 
   Result := False;
-  case AskWhatToDo() of
+  case AskWhatToDo(Version) of
+    ChoiceUpgrade: Result := True;
     ChoiceUninstall: begin
          if not Exec(Uninstaller, '', '', SW_SHOW, ewWaitUntilTerminated, Code) then
            MsgBox('The uninstaller could not be started: ' + SysErrorMessage(Code), mbError, MB_OK);
@@ -265,26 +327,44 @@ begin
     FixUnreachableInstallDir();
 end;
 
-// Before the program files go: "MonoLog.exe --purge-local-data" deletes the
-// device key, the trusted-devices database, the log, the Home list and temp
-// leftovers (monolog/cleanup.py). Vaults and their ledgers stay. Done here,
-// not in [UninstallRun], so the check below happens at uninstall time: if a
-// broken install lost the bundled Python, the cleanup is skipped instead of
-// leaving the uninstaller waiting on an error window.
+// Whether to remove the device identity, trusted devices, settings and log as
+// well. No is the default: without them, every device has to pair again.
+function RemoveDeviceData(): Boolean;
+begin
+  if UninstallSilent() then
+    Result := ExpandConstant('{param:PURGE|0}') = '1'
+  else
+    Result := MsgBox('Also remove what MonoLog keeps on this computer: this device''s identity, its list of ' +
+      'trusted devices, the app settings and the log?' + #13#10#13#10 +
+      'Choose No if you may install MonoLog again. Your devices stay paired.' + #13#10 +
+      'Choose Yes to remove it. Every device then has to pair with this one again.' + #13#10#13#10 +
+      'Your vaults and their sync ledgers are kept either way.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
+// Before the program files go, the app removes its own data: everything
+// (--purge-local-data) or only temporary leftovers, such as decrypted copies a
+// crash left behind (--purge-temp-data). See monolog/cleanup.py. Done here, not
+// in [UninstallRun], so the check below happens at uninstall time: if a broken
+// install lost the bundled Python, the cleanup is skipped instead of leaving
+// the uninstaller waiting on an error window.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Code: Integer;
+  What: String;
 begin
   if CurUninstallStep <> usUninstall then
     exit;
   if not FileExists(ExpandConstant('{app}\_internal\python311.dll')) then
   begin
-    Log('MonoLog runtime missing; skipping --purge-local-data.');
+    Log('MonoLog runtime missing; nothing but the program is removed.');
     exit;
   end;
-  if not Exec(ExpandConstant('{app}\{#AppExe}'), '--purge-local-data', '',
-              SW_HIDE, ewWaitUntilTerminated, Code) then
-    Log('--purge-local-data could not start: ' + SysErrorMessage(Code))
+  if RemoveDeviceData() then
+    What := '--purge-local-data'
   else
-    Log('--purge-local-data finished with code ' + IntToStr(Code));
+    What := '--purge-temp-data';
+  if not Exec(ExpandConstant('{app}\{#AppExe}'), What, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log(What + ' could not start: ' + SysErrorMessage(Code))
+  else
+    Log(What + ' finished with code ' + IntToStr(Code));
 end;

@@ -1,6 +1,6 @@
 # MonoLog Vault (Alpha) — Terms and Conditions
 
-For MonoLog Vault 0.1.5 (Alpha) · 23 December 2026
+For MonoLog Vault 0.1.6 (Alpha) · 25 December 2026
 
 These terms apply to the MonoLog Vault alpha release builds (the "alpha release"). They
 cover the installer, the app and the command-line tool. Read them before you install. **By
@@ -48,17 +48,25 @@ out the risks you accept by using it.
 - You are responsible for keeping your own backups.
 - Each vault's sync ledger is kept in `%LOCALAPPDATA%\MonoLog\Ledgers`. If it is missing, for
   example after copying a vault to another computer, MonoLog rebuilds it from the vault.
-- Uninstalling removes the app and everything it keeps on your computer, including the device keys,
-  settings and list of trusted devices, **except your vaults and their sync ledgers**. Delete those
-  yourself if you no longer need them.
+- Installing a newer version over this one keeps your vaults, device keys, trusted devices and
+  settings.
+- Uninstalling removes the app and asks whether to also remove the device keys, the list of trusted
+  devices, the settings and the log. **Your vaults and their sync ledgers are always kept.** Delete
+  those yourself if you no longer need them.
 
 ## 4. Network and privacy
 
-- The alpha release has no accounts, no telemetry and no analytics. It does not connect to the
-  internet.
+- The alpha release has no accounts, no telemetry and no analytics.
+- **It connects to the internet only to look for updates, and only if you agree.** The desktop app asks
+  the first time it starts, and you can change your answer in Settings > General at any time:
+  - If you agree, it asks monologvault.org once a day whether there is a newer version. "Check now" in
+    Settings asks once.
+  - The request contains nothing about you, your vaults, your computer or the version you use. Like any
+    website, the server sees your IP address. The website is hosted by GitHub.
+  - An update is downloaded only when you choose to download it.
 - To find and sync your devices, it uses your **local network**:
-  - It announces this computer's name, a device identifier and a port number to other devices on
-    the same network.
+  - It announces this computer's name, a device identifier, a port number and its MonoLog version to
+    other devices on the same network.
   - During pairing, the two devices exchange their names and models.
 - Use pairing and sync only on networks you trust.
 
@@ -96,8 +104,10 @@ as the law permits.
 ## 8. Support and updates
 
 - **We have no obligation to provide support, fixes or updates.**
-- The alpha release does not update itself. Install new releases yourself from monologvault.org or the
-  project's GitHub Releases page.
+- The alpha release never installs an update by itself. If you use the update check, the app offers a new
+  release and starts its installer when you tell it to, after checking the release signature and the
+  checksum. You can also install new releases yourself from monologvault.org or the project's GitHub
+  Releases page.
 - If you send us feedback, you agree that we may use it freely to improve MonoLog Vault.
 
 ## 9. Changes to these terms

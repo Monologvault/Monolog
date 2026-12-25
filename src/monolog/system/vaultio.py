@@ -1,6 +1,8 @@
 import struct
 import os 
 
+from monolog import vaultformat
+
 class VaultIO:
     def __init__(self, filepath: str):
         self.filepath = filepath
@@ -40,7 +42,7 @@ class VaultIO:
         header_format = '>4sBBB16s12s48s12s32s'
         cipher_stream = struct.pack(
             header_format,
-            b"SCAF",
+            vaultformat.MAGIC,
             major,
             minor,
             patch,
@@ -56,12 +58,26 @@ class VaultIO:
 
     def read_header(self) -> tuple:
         # Reads only the first 23 static bytes
-        header_format = '>4sBBB16s'
         with open(self.filepath, 'rb') as rfile:
-            header = rfile.read(23)  
-            output = struct.unpack(header_format, header)
-        return output  
-    
+            return self._unpack_header(rfile.read(23))
+
+    @staticmethod
+    def _unpack_header(header: bytes) -> tuple:
+        if len(header) != 23:
+            raise vaultformat.VaultFormatError("This file is not a MonoLog vault: it is too short.")
+        return struct.unpack('>4sBBB16s', header)
+
+    def read_zones(self, backups: dict = None) -> tuple:
+        """(header, lockbox, pointer) as read_header(), read_lockbox() and
+        read_pointer() return them, but with the given backups (see backups())
+        in place of the zones they cover. Read-only: a dry run of rescue_vault()."""
+        backups = backups or {}
+        with open(self.filepath, 'rb') as rfile:
+            head = rfile.read(127)
+        return (self._unpack_header(backups.get(".ahs", head[:23])),
+                struct.unpack('>12s48s', backups.get(".als", head[23:83])),
+                struct.unpack('>12s32s', backups.get(".ams", head[83:127])))
+
     def atomic_header_swap(self, magic_num : bytes, version : str , salt : bytes, cvp : bool = False):
         #cvp = explicitly being called in Change Vault Password, will not delete password 
         backup_path = self.filepath + ".ahs" 
@@ -246,6 +262,37 @@ class VaultIO:
         if os.path.exists(backup_path):
             try:
                 os.remove(backup_path)
+            except OSError:
+                pass
+
+    def write_note(self, offset: int, note: bytes):
+        """Writes the version note at `offset`, the end of the live map. A torn
+        write only makes the note unreadable; map and pointer are not touched."""
+        with open(self.filepath, 'r+b') as f:
+            f.seek(offset)
+            f.write(note)
+            os.fsync(f.fileno())
+
+    def backups(self) -> dict:
+        """{suffix: contents} of the crash-recovery backups next to the vault
+        that have the right size (the same test rescue_vault() makes)."""
+        found = {}
+        for suffix, size in vaultformat.BACKUP_SIZES.items():
+            try:
+                with open(self.filepath + suffix, 'rb') as f:
+                    data = f.read()
+            except OSError:
+                continue
+            if len(data) == size:
+                found[suffix] = data
+        return found
+
+    def retire_backups(self, used):
+        """After a successful rescue: keeps the used backups as *.restored
+        (never applied again automatically) instead of deleting them."""
+        for suffix in used:
+            try:
+                os.replace(self.filepath + suffix, self.filepath + suffix + vaultformat.USED_SUFFIX)
             except OSError:
                 pass
 

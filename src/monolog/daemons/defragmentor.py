@@ -50,7 +50,7 @@ class Defragmentation:
         nmap_iv, nmap_ciphertext = local_aesgcm.encrypt_cipherstream(nmap_pt)
         nmap_P = tmp_vaultio.get_eof()
         nmap_L = len(nmap_iv) + len(nmap_ciphertext)
-        tmp_vaultio.append_map(nmap_iv, nmap_ciphertext)
+        tmp_vaultio.append_map(nmap_iv, nmap_ciphertext + self.orchestrator.version_note(local_aesgcm))
 
         identifier_pt = struct.pack('>QQ', nmap_P, nmap_L)
         iv_identifier, identifier_ct = local_aesgcm.encrypt_cipherstream(identifier_pt)

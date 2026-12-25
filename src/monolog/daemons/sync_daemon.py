@@ -19,7 +19,9 @@ connection at all, which also replaces the old 20 s ping-pong cooldown. The
 hash never leaves this device.
 
 Order: compromised devices first (the session tells them to wipe), then the
-online peer that has waited longest since its last sync.
+online peer that has waited longest since its last sync. A device whose beacon
+announces another sync protocol is never contacted; the apps show which of the
+two needs the update.
 """
 import hashlib
 import random
@@ -31,18 +33,21 @@ import msgpack
 
 from monolog.crypto_core import hashing
 from monolog.network import NetworkWorker
+from monolog.network.discovery import sync_problem
 from monolog.system import LocalOpcodes
 
 # Tasks that the network worker itself queues while a session is running.
 # They are not changes made on this device, so they do not trigger a sync:
 # otherwise the daemon would dial a peer back in the middle of its session.
 _SESSION_OPCODES = {LocalOpcodes.LOCAL_FORK, LocalOpcodes.LOCAL_MARK_SYNC}
+# Changes nothing a peer would want to know about.
+_PRIVATE_OPCODES = {LocalOpcodes.LOCAL_STAMP}
 
 
 def _is_local_change(opcode) -> bool:
     if not isinstance(opcode, (bytes, bytearray)):
         return False
-    if opcode in _SESSION_OPCODES:
+    if opcode in _SESSION_OPCODES or opcode in _PRIVATE_OPCODES:
         return False
     return not opcode.startswith(b"Q2")          # Q2xxx = applied from a peer
 
@@ -225,6 +230,12 @@ class AutoSyncDaemon:
                 retry_at = self._backoff.get(peer, (0.0, 0.0))[0]
                 appeared_at = self._appeared.get(peer)
             if retry_at > now:
+                continue
+
+            if sync_problem(data):                 # they could not understand each other
+                with self._state:
+                    self._appeared.pop(peer, None)
+                    self._backoff.pop(peer, None)
                 continue
 
             if self.worker.peers.check_if_compromised(peer):

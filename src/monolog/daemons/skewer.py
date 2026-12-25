@@ -188,6 +188,9 @@ class TaSkewer:
                 archived_v_ts=args["archived_v_ts"]
             )
 
+        elif opcode == LocalOpcodes.LOCAL_STAMP:
+            return self.orchestrator.stamp_version()
+
         elif opcode == LocalOpcodes.LOCAL_MARK_SYNC:
             return self.orchestrator.ledger.mark_synced(
                 uuid=args["uuid"],

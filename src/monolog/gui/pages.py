@@ -245,6 +245,7 @@ class FilePage(Backstage):
         self.row_location = vault.row("Location", "", [show])
         self.row_size = vault.row("Size on disk", "")
         self.row_items = vault.row("Items", "")
+        self.row_opened = vault.row("Last opened with", "")
         ledger_show = small_button(SHOW_IN_FOLDER)
         ledger_show.clicked.connect(self.showLedger)
         self.ledger_show = ledger_show
@@ -286,12 +287,13 @@ class FilePage(Backstage):
             self.exitApp.emit()
 
     def set_info(self, info: dict):
-        """info: name, folder, size, items, ledger, ledger_exists, defrag,
+        """info: name, folder, size, items, opened, ledger, ledger_exists, defrag,
         trusted, version (all display text, except ledger_exists)."""
         self.row_file.set_sub(info.get("name", ""))
         self.row_location.set_sub(os.path.normpath(info["folder"]) if info.get("folder") else "")
         self.row_size.set_sub(info.get("size", ""))
         self.row_items.set_sub(info.get("items", ""))
+        self.row_opened.set_sub(info.get("opened", ""))
         self.row_ledger.set_sub(os.path.normpath(info["ledger"]) if info.get("ledger") else "")
         self.ledger_show.setEnabled(bool(info.get("ledger_exists")))
         self.ledger_show.setToolTip("" if info.get("ledger_exists") else
@@ -643,6 +645,8 @@ class SettingsPage(Backstage):
     renameRequested = Signal()
     changePasswordRequested = Signal()
     ribbonApplied = Signal(list)
+    updatesToggled = Signal(bool)
+    updateCheckRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -730,6 +734,19 @@ class SettingsPage(Backstage):
         delete = security.row("Permanently delete vault", FUTURE, [small_button("Delete vault")], danger=True)
         delete.set_available(False, FUTURE)
 
+        about = self.section(lay, "Updates")
+        self.auto_update = QCheckBox("On")
+        self.auto_update.setObjectName("rowCheck")
+        self.auto_update.setCursor(Qt.PointingHandCursor)
+        self.auto_update.clicked.connect(self.updatesToggled)          # clicks only: set_updates() changes nothing
+        self.row_auto_update = about.row(
+            "Check for updates",
+            "Asks monologvault.org once a day whether there is a newer version. Nothing about you or your "
+            "vaults is sent, and nothing is downloaded until you say so.", [self.auto_update])
+        self.update_now = small_button("Check now")
+        self.update_now.clicked.connect(self.updateCheckRequested)
+        self.row_version = about.row("MonoLog Vault", "", [self.update_now])
+
         lay = self.add_page("ribbon", "Customize Ribbon",
                             "Choose which tabs, groups and buttons appear. Use the arrows to reorder.")
         self.customizer = RibbonCustomizer()
@@ -746,6 +763,15 @@ class SettingsPage(Backstage):
         self.mode_buttons[choice["mode"]].setChecked(True)
         self.swatches[choice["colour"]].setChecked(True)
         self.row_colour.set_sub(theme.COLOURS[choice["colour"]][0])
+
+    def set_updates(self, available: bool, enabled: bool, version: str, last: str, checking: bool):
+        """available: False in a build without a release key, which cannot verify an update."""
+        self.auto_update.setChecked(enabled and available)
+        self.row_version.title.setText(f"MonoLog Vault {version}")
+        self.row_version.set_sub(last if available else "This build has no release key, so it can't check for "
+                                                        "updates.")
+        self.row_auto_update.set_available(available)
+        self.update_now.setEnabled(available and not checking)
 
     def set_defrag(self, enabled: bool, hours: int, unit: str, last: str):
         self._loading = True

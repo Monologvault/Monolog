@@ -45,10 +45,4 @@ class MfaKdf:
             return(self.hash)
         else: 
             raise Exception("Instance already used, cannot use more than once")
-    def verify(self, master_password, weak_password, hash):
-        if self._used is False:
-            if self.derive(master_password, weak_password) == hash:
-                return True
-            else:
-                return False
 

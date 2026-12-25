@@ -75,7 +75,6 @@ def selftest(report_path: str) -> int:
         import shutil
         import tempfile
         from monolog.daemons import TaSkewer
-        from monolog.gui.controller import decrypt_to
         from monolog.orchestrator import VaultManager
         from monolog.system import LocalOpcodes
         tmp = tempfile.mkdtemp(prefix="monolog_selftest_")
@@ -96,7 +95,7 @@ def selftest(report_path: str) -> int:
             m.skewer.stop()
             (uuid, v_ts), = m.vaultdb.get_active_files()
             out = bytearray()
-            decrypt_to(m, uuid, v_ts, out.extend)
+            m.decrypt_file(uuid, v_ts, out.extend)
             m.lock_vault()
             assert bytes(out) == data, "decrypted file differs"
             return "create, ingest via skewer, reopen, decrypt ok"
@@ -116,12 +115,16 @@ def selftest(report_path: str) -> int:
 if os.environ.get("MONOLOG_SELFTEST"):
     sys.exit(selftest(os.environ["MONOLOG_SELFTEST"]))
 
-# The uninstaller runs this before deleting the program files: remove
-# everything MonoLog keeps on this device except vaults and their ledgers
-# (see monolog/cleanup.py). No window opens.
+# The uninstaller runs one of these before deleting the program files: remove
+# everything MonoLog keeps on this device except vaults and their ledgers, or
+# only temporary leftovers (see monolog/cleanup.py). No window opens.
 if "--purge-local-data" in sys.argv[1:]:
     from monolog.cleanup import purge_local_data
     purge_local_data()
+    sys.exit(0)
+if "--purge-temp-data" in sys.argv[1:]:
+    from monolog.cleanup import purge_temp_data
+    purge_temp_data()
     sys.exit(0)
 
 from monolog.gui.main import main  # noqa: E402

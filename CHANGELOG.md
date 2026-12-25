@@ -3,15 +3,42 @@
 All notable changes to MonoLog Vault are listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
 [Semantic Versioning](https://semver.org/). Until 1.0.0, any release may change the vault format
-or the sync protocol.
+or the sync protocol. A newer MonoLog always opens the vaults of an older one.
 
 Every release so far is an alpha release, so versions are written as **0.1.1 (Alpha)**. A
 version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.6] (Alpha) — 2026-12-25
+
+Release notes: [docs/release-notes/0.1.6-alpha.md](docs/release-notes/0.1.6-alpha.md).
+
+### Added
+
+- Setup offers **Upgrade** (or **Reinstall**) when MonoLog is already installed. It replaces the
+  program files only; the device identity, trusted devices and settings stay. It never replaces a newer
+  version with an older one.
+- An opt-in update check in the desktop app (`monolog/updates.py`). It is off until the user agrees at the
+  first start. It accepts only update information signed with the release key (ML-DSA-65), and starts
+  an installer only after checking its size and SHA-256. `packaging/release.py` makes the key and signs
+  a release; a release build now requires the key.
+- Discovery announces the sync protocol number and the app version (`PROTOCOL` and `APP-VERSION` in the
+  mDNS record). Devices with another protocol are not contacted, and the app and the CLI say which device
+  to update. Releases that announce nothing count as protocol 1, which all 0.1.x releases speak.
+- A vault or a clone written in a newer `.scaf` format is refused with a message saying so, before any
+  password work and without changing it. Before, it was reported as a wrong password or misread.
+- The CLI repairs a vault after an interrupted write when it opens it, as the desktop app does.
+- A vault remembers which MonoLog version last opened it (encrypted, inside the `.scaf`). File > Vault
+  Properties shows it. Releases up to 0.1.5 ignore the note and still open the vault.
+
 ### Fixed
 
+- Restoring an older version of a file that also has a live version failed with an internal error.
+- Deleting a file again within a second of restoring it failed half-way (M13 in SECURITY.md). A new
+  version's timestamp is now always later than the one it replaces.
+- Changing the password wrote format version 0.1.0 into the vault's header, whatever it was before.
+- A decrypted Ghost Mode copy was left behind when the external program could not be started.
 - If reading the vault's map from disk failed, locking the vault afterwards could save an empty map
   over the real one. A map that could not be read is now never written back.
 - In the CLI, changing the password right after creating a vault failed.
@@ -23,11 +50,21 @@ version written without "(Alpha)" will mean a stable release.
 
 ### Changed
 
+- Uninstalling asks whether to remove the device identity, trusted devices, settings and log. The
+  default keeps them; a silent uninstall keeps them unless it is started with `/PURGE=1`.
+- The desktop app no longer contains its own code for decrypting files, opening vaults with crash recovery,
+  or renaming and deleting vault files. The backend does these for both apps.
 - These fixes are in the backend modules that own the data. The desktop app had its own workarounds
   for them, which are removed.
 - The vault's task queue reports how each task ended to whoever queued it. Error messages in the app
   now give the reason instead of pointing to the console.
 - Changing the password in the desktop app is faster: it derives two keys instead of three.
+
+### Removed
+
+- Unused code: QR-code pairing (`network/pairing.py`, `network/mobilediscovery.py`) and with it the `qrcode`
+  dependency, `VaultManager.stream_file`, `preview_file` and `download_temp_file`, `MfaKdf.verify`,
+  `VaultDatabase.get_files_in_folder` and `restore_file`, `SyncLedger.purge_deleted`.
 
 ## [0.1.5] (Alpha) — 2026-12-23
 
@@ -251,7 +288,8 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/Monologvault/monolog/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Monologvault/monolog/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Monologvault/monolog/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Monologvault/monolog/releases/tag/v0.1.3

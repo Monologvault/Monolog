@@ -54,8 +54,7 @@ a = Analysis(
         "PySide6.QtMultimedia", "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtPdf",
         "PySide6.QtBluetooth", "PySide6.QtSensors", "PySide6.QtPositioning", "PySide6.QtLocation",
         "PySide6.QtNetwork", "PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets", "PySide6.QtVirtualKeyboard",
-        # Pillow (13 MB): only qrcode's image output uses it, and nothing calls
-        # MobileQRDiscovery.generate_qr. build.py still uses Pillow at build time.
+        # Pillow (13 MB): build.py makes the icons with it; the app never uses it
         "PIL",
         # pywin32 extras; portalocker needs only win32file/pywintypes
         "win32com", "pythoncom", "pythonwin", "win32ui",

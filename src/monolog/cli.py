@@ -33,10 +33,10 @@ import traceback
 from monolog.orchestrator import VaultManager
 from monolog.daemons import TaSkewer, errors_of
 from monolog.network.network_worker import NetworkWorker
+from monolog.network.discovery import sync_problem
 from monolog.daemons import AutoSyncDaemon
 from monolog.system import LocalOpcodes, TransferProgress
-from monolog.crypto_core import hashing, AesGcm
-from monolog.system.ghostfile import GhostFileIO
+from monolog.crypto_core import hashing
 from monolog.vaultmap import VaultDatabase
 
 # sync_state of a file (see VaultDatabase): 3 = fully synced, 2/1 = retrying a
@@ -76,6 +76,9 @@ def start_vault_services(manager: VaultManager):
 
     if not getattr(manager, 'skewer', None):
         manager.skewer = TaSkewer(manager)
+
+    # Before the network, so the vault is stamped even if no port is free.
+    manager.skewer.push(LocalOpcodes.LOCAL_STAMP)
 
     if not getattr(manager, 'worker', None):
         manager.worker = NetworkWorker(
@@ -317,47 +320,15 @@ def pick_directory(manager, action="SAVE FILE IN THIS FOLDER"):
 # Ghost File Launch & Edit Helper
 # ==========================================
 def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
-    """Decrypts file via GhostFileIO, launches it, and pushes LOCAL_EDIT on close."""
-    import hashlib
-
-    meta = manager.vaultdb.get_meta(uuid, v_ts)
-    chunks = manager.hashmap.get_meta(uuid, v_ts)
-
-    if not meta or not chunks:
-        raise FileNotFoundError("File metadata or chunks missing in vault.")
-
-    ghost_io = GhostFileIO()
-    filename = os.path.basename(meta['virtual_path'])
-    ghost_path = ghost_io.create_ghost_path(filename)
-
-    local_aes = AesGcm(manager.dek)
-    with manager.io_lock:
-        for chunk in chunks:
-            ct = manager.vaultio.read_cargo(chunk['start'], chunk['end'])
-            pt = local_aes.decrypt_cipherstream(chunk['iv'], ct)
-            ghost_io.write_decrypted_chunk(ghost_path, pt)
-
-    with open(ghost_path, 'rb') as f:
-        original_hash = hashlib.sha256(f.read()).digest()
-    original_mtime = os.path.getmtime(ghost_path)
-    original_size = os.path.getsize(ghost_path)
-
-    print(f"\n[*] Launching [{filename}] at: {ghost_path}")
-    ghost_io.launch_file(ghost_path)
-
-    input("\n[!] Save your edits in the editor, close it, and press Enter here...")
-
-    task = manager.skewer.push(
-        LocalOpcodes.LOCAL_EDIT,
-        ghost_filepath=ghost_path,
-        original_hash=original_hash,
-        original_mtime=original_mtime,
-        original_size=original_size,
-        uuid=uuid,
-        active_v_ts=v_ts,
-        ghost_io=ghost_io
-    )
-    return task.result()                 # True if a new version was saved
+    """Decrypts the file into a private temp folder, launches it, and pushes LOCAL_EDIT on close."""
+    edit = manager.checkout_file(uuid, v_ts)
+    try:
+        print(f"\n[*] Launching {edit['ghost_filepath']}")
+        edit["ghost_io"].launch_file(edit["ghost_filepath"])
+        input("\n[!] Save your edits in the editor, close it, and press Enter here...")
+        return manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result()   # True if a new version was saved
+    finally:
+        edit["ghost_io"].wipe_session()  # whatever happened, no decrypted copy stays behind
 
 
 def fits_path_limit(path: str) -> bool:
@@ -605,6 +576,8 @@ def scan_and_connect_peer(worker: NetworkWorker, is_pair_mode: bool = False):
 
         peer_list.append((raw_name, data))
         print(f"  {len(peer_list)}. {display_name} ({data['ip']}:{data['port']}) [{short_hash}...] -> {status_tag}")
+        if sync_problem(data):
+            print(f"       ⛔ {sync_problem(data)}")
 
     if not peer_list:
         input("\n[-] No eligible peers found. Press Enter.")
@@ -617,6 +590,9 @@ def scan_and_connect_peer(worker: NetworkWorker, is_pair_mode: bool = False):
         return False
 
     _, selected_data = peer_list[int(p_choice) - 1]
+    if sync_problem(selected_data):
+        input(f"\n[!] {sync_problem(selected_data)} Press Enter.")
+        return False
     target_ip = selected_data["ip"]
     target_port = selected_data["port"]
     expected_mdns_hash = hashing.hash_convert_bytes(selected_data["ML-DSA-HASH"])
@@ -833,8 +809,10 @@ def run_cli():
 
                 try:
                     manager = VaultManager(active_vault_path)
-                    manager.unlock_hash(mp, wp)
-                    manager.boot_vault()
+                    repaired = manager.open_vault(mp, wp)
+                    if repaired:
+                        print("\n[!] An interrupted write had damaged this vault. It was repaired from its "
+                              f"crash-recovery backups ({', '.join(repaired)}). Check your recent changes.")
                     start_vault_services(manager)
                     input("\n[+] Vault unlocked. Press Enter.")
                 except Exception as e:

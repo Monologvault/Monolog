@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import random
 
+from monolog import vaultformat
 from monolog.system import VaultIO
 from monolog.vaultmap import VaultMap
 from monolog.crypto_core import AesGcm, MfaKdf
@@ -44,7 +45,9 @@ class VaultDynamicManager:
             
             #execute atomic swaps on the physical file
             with self.orchestrator.io_lock:
-                self.vaultio.atomic_header_swap(b'SCAF', '0.1.0', new_salt, True)
+                # Only the salt changes: the vault keeps the format it has.
+                magic, major, minor, patch, _salt = self.vaultio.read_header()
+                self.vaultio.atomic_header_swap(magic, f"{major}.{minor}.{patch}", new_salt, True)
                 self.vaultio.atomic_lockbox_swap(dek_iv, encrypted_dek, True)
                 
                 #clean up
@@ -92,6 +95,8 @@ class VaultDynamicManager:
             magic_num = tfile.read(4)
             if magic_num != b"TRAN":
                 raise ValueError("Invalid File State! Expected 'TRAN' magic number")
+            # A clone of a vault this release cannot open: refuse it before it is unlocked.
+            vaultformat.check(vaultformat.MAGIC, *tfile.read(3))
             
             tfile.seek(23)
             lockbox = tfile.read(60)
@@ -115,7 +120,7 @@ class VaultDynamicManager:
             tfile.write(ndek_iv + ndek_cipher)
 
             tfile.seek(0)
-            tfile.write(b"SCAF")
+            tfile.write(vaultformat.MAGIC)
             os.fsync(tfile.fileno())
         
         shutil.move(received_tmp_path, final_dest_path)
@@ -148,7 +153,7 @@ class VaultDynamicManager:
         nmap_P = self.tmpvaultio.get_eof()
         nmap_L = len(nmap_iv) + len(nmap_ciphertext)
         #==================================
-        self.tmpvaultio.append_map(nmap_iv, nmap_ciphertext)
+        self.tmpvaultio.append_map(nmap_iv, nmap_ciphertext + self.orchestrator.version_note(self.encrypt_aesgcm))
         #==================================
         identifier_pt = struct.pack('>QQ', nmap_P, nmap_L)
         iv_identifier, identifier_ct = self.encrypt_aesgcm.encrypt_cipherstream(identifier_pt)

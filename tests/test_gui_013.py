@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 
+from monolog.daemons.syncledger import legacy_ledger_path                  # noqa: E402
 from monolog.gui import controller as C, ribbon_layout as RL           # noqa: E402
 
 DAY = 86400.0
@@ -209,10 +210,10 @@ def test_rename_moves_the_vault_backups_and_ledger(tmp_path, ledger_dir):
 
 def test_rename_moves_a_legacy_ledger(tmp_path, ledger_dir):
     path = _vault(tmp_path)
-    with open(C.legacy_ledger_path(path), "wb") as f:
+    with open(legacy_ledger_path(path), "wb") as f:
         f.write(b"old ledger")
     new = C.rename_vault_files(path, "New.scaf")
-    assert open(C.legacy_ledger_path(new), "rb").read() == b"old ledger"
+    assert open(legacy_ledger_path(new), "rb").read() == b"old ledger"
 
 
 def test_rename_refuses_an_open_vault_or_a_taken_name(tmp_path, ledger_dir):

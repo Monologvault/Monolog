@@ -35,6 +35,12 @@ def ledger_dir() -> str:
     return os.path.join(base, "MonoLog", "Ledgers")
 
 
+def path_key(vault_path: str) -> str:
+    """What this device keys a vault's own data by: a hash of its absolute path."""
+    full = os.path.normcase(os.path.abspath(vault_path))
+    return hashlib.sha3_256(full.encode("utf-8")).hexdigest()[:24]
+
+
 def ledger_path_for(vault_path: str) -> str:
     """The ledger file for the vault at vault_path.
 
@@ -42,10 +48,8 @@ def ledger_path_for(vault_path: str) -> str:
     device (or two SV_NODE test nodes) never share a ledger. The vault's name
     is kept in front of the hash only to make the folder readable.
     """
-    full = os.path.normcase(os.path.abspath(vault_path))
-    key = hashlib.sha3_256(full.encode("utf-8")).hexdigest()[:24]
     stem = os.path.splitext(os.path.basename(vault_path))[0]
-    return os.path.join(ledger_dir(), f"{stem}-{key}.enc")
+    return os.path.join(ledger_dir(), f"{stem}-{path_key(vault_path)}.enc")
 
 
 def legacy_ledger_path(vault_path: str) -> str:
@@ -270,10 +274,6 @@ class SyncLedger:
                 final_action = self.ACTION_RENAME
             result.append((uuid, meta_ts, final_action, data_ts, is_del))
         return result
-
-    def purge_deleted(self):
-        self.ledger = {u: s for u, s in self.ledger.items() if not s[2]}
-        self._flush()
 
         
     def close(self):

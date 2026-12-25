@@ -6,9 +6,9 @@ import struct
 import concurrent.futures
 import threading
 import portalocker
-import tempfile
 from collections import deque
 
+from monolog import __version__, vaultformat
 from monolog.crypto_core import MfaKdf, AesGcm
 from monolog.vaultmap import VaultMap, VaultDatabase
 from monolog.system import VaultIO, GhostFileIO, IDGenerator, TransferProgress
@@ -67,10 +67,11 @@ class VaultManager:
         map_identifier_pt = struct.pack('>QQ', P, L)
         _, map_identifier_ct = local_aesgcm.encrypt_cipherstream(map_identifier_pt, map_identifier_iv)
         #==================================
-        self.vaultio.initialize_new_vault("0.1.0", salt, dek_iv, encrypted_dek, map_identifier_iv, map_identifier_ct)
+        self.vaultio.initialize_new_vault(vaultformat.VERSION_TEXT, salt, dek_iv, encrypted_dek, map_identifier_iv, map_identifier_ct)
         salt, map_identifier_iv, map_identifier_ct = b"", b"", b""
         self.hashmap = VaultMap()
         self.vaultdb = VaultDatabase()
+        self.last_opened_with = __version__
         #==================================
         # A brand-new vault has no history. A ledger already at this path
         # belongs to an earlier vault that was saved under the same name.
@@ -80,7 +81,9 @@ class VaultManager:
 
 
     def unlock_hash(self, master_password, weak_password):
-        self.check, self.major, self.minor, self.patch, self.salt = self.vaultio.read_header()
+        header = self.vaultio.read_header()
+        vaultformat.check(*header)            # not a vault, or from a newer MonoLog: say so, change nothing
+        self.check, self.major, self.minor, self.patch, self.salt = header
         #==================================
         kdf = MfaKdf(existing_salt = self.salt)
         raw_kek = kdf.derive(master_password, weak_password)
@@ -108,14 +111,55 @@ class VaultManager:
         if not os.path.exists(self.filepath):
             raise FileNotFoundError("Vault does not exist!")
 
-        #CHECK 1 :
-        if self.vaultio.read_header()[0] != b'SCAF':
-            raise ValueError("Not a valid SCAF File")
-        else:
-            None
-        
+        vaultformat.check(*self.vaultio.read_header())
         self._load_state_from_disc()
+        # Read before this version leaves its own note: "" for 0.1.5 and earlier.
+        self.last_opened_with = self._read_version_note()
         self._open_ledger()
+
+    def open_vault(self, master_password, weak_password) -> list:
+        """unlock_hash() and boot_vault(), with recovery from an interrupted write.
+
+        If the vault does not open but its crash-recovery backups make it open
+        with THIS password, they are put back first. Returns the suffixes of
+        the backups used ([] normally); they are kept as *.restored.
+
+        The repair writes to the .scaf without the skewer because there is none
+        yet: this process holds the vault's exclusive OS lock (__init__) and no
+        service, sync or skewer thread exists before the vault is open.
+        """
+        try:
+            self.unlock_hash(master_password, weak_password)
+            self.boot_vault()
+            return []
+        except Exception:
+            backups = self.vaultio.backups()
+            if not backups or not self._opens_with(backups, master_password, weak_password):
+                raise
+        with self.io_lock:
+            self.vaultio.rescue_vault()
+        self.unlock_hash(master_password, weak_password)
+        self.boot_vault()
+        self.vaultio.retire_backups(backups)
+        return sorted(backups)
+
+    def _opens_with(self, backups: dict, master_password, weak_password) -> bool:
+        """Read-only dry run: would the vault decrypt (key, pointer and map)
+        with these backups in place of the zones they cover? False for a wrong
+        password too."""
+        try:
+            header, lockbox, pointer = self.vaultio.read_zones(backups)
+            vaultformat.check(*header)
+            kek = MfaKdf(existing_salt=header[4]).derive(master_password, weak_password)
+            dek = AesGcm(kek).decrypt_cipherstream(*lockbox)
+            aes = AesGcm(dek)
+            offset, length = struct.unpack('>QQ', aes.decrypt_cipherstream(*pointer))
+            if length:
+                blob = self.vaultio.read_map(offset, length)
+                aes.decrypt_cipherstream(blob[:12], blob[12:])
+            return True
+        except Exception:
+            return False
 
     def _open_ledger(self):
         """Opens this device's ledger for the vault, rebuilding it if there is none.
@@ -155,9 +199,7 @@ class VaultManager:
         an empty one.
         """
         local_aesgcm = AesGcm(self.dek)
-        iv_identifier, identifier_ct = self.vaultio.read_pointer()
-        identifier_pt = local_aesgcm.decrypt_cipherstream(iv_identifier, identifier_ct)
-        P, L = struct.unpack(">QQ", identifier_pt)
+        P, L = self._map_location()
         self._last_map_len = L
 
         if getattr(self, 'vaultdb', None) is not None:
@@ -179,6 +221,44 @@ class VaultManager:
             vaultdb.db_map_sync(hashmap.stitch(map_pt))
             del map_pt
         self.hashmap, self.vaultdb = hashmap, vaultdb
+
+    def _map_location(self) -> tuple:
+        """(offset, length) of the live map in the .scaf."""
+        return struct.unpack(">QQ", AesGcm(self.dek).decrypt_cipherstream(*self.vaultio.read_pointer()))
+
+    # ----- The version note (monolog/vaultformat.py) ---------------------
+
+    @staticmethod
+    def version_note(aesgcm: AesGcm) -> bytes:
+        """This version's note, encrypted. Whoever writes a map puts it behind it."""
+        return b"".join(aesgcm.encrypt_cipherstream(vaultformat.pack_note(__version__)))
+
+    def _read_version_note(self) -> str:
+        """The MonoLog version that last opened the vault, or "" without a readable note."""
+        end = sum(self._map_location())
+        note = self.vaultio.read_cargo(end, end + vaultformat.NOTE_SIZE)
+        try:
+            return vaultformat.unpack_note(AesGcm(self.dek).decrypt_cipherstream(note[:12], note[12:]))
+        except Exception:
+            return ""                         # none, or file data that an interrupted write left there
+
+    def stamp_version(self) -> bool:
+        """Notes in the vault that this version opened it (LOCAL_STAMP).
+
+        True if it wrote something. The note goes right behind the live map. If
+        anything but a note is there already, a new map is written instead,
+        which brings its own.
+        """
+        with self.io_lock:
+            found = self._read_version_note()
+            if found == __version__:
+                return False
+            end = sum(self._map_location())
+            if found or self.vaultio.get_eof() == end:
+                self.vaultio.write_note(end, self.version_note(AesGcm(self.dek)))
+            else:
+                self.sync_map_to_disc()
+            return True
 
     def lock_vault(self):
         with self.io_lock:  
@@ -254,7 +334,7 @@ class VaultManager:
         if filesize == 0:
             # An empty file still needs exactly one chunk. range(0, 0, chunk_io)
             # yields nothing, which stores the file with zero chunks -- and
-            # stream_file() then raises FileNotFoundError, so the vault could not
+            # decrypt_file() then raises FileNotFoundError, so the vault could not
             # hold an empty file at all. AES-GCM of b"" is a valid 16 byte tag
             # that decrypts back to b"", so one zero length coordinate round
             # trips correctly.
@@ -315,7 +395,19 @@ class VaultManager:
             map_pointer_iv, map_pointer_cipher = self.vaultio.read_pointer()
             map_pointer_pt = local_aesgcm.decrypt_cipherstream(map_pointer_iv, map_pointer_cipher)
             map_P, map_L = struct.unpack('>QQ', map_pointer_pt)
-            self.vaultio.atomic_map_swap(iv_identifier, identifier_ct, nmap_P, nmap_iv, nmap_ciphertext)
+            self.vaultio.atomic_map_swap(iv_identifier, identifier_ct, nmap_P, nmap_iv,
+                                         nmap_ciphertext + self.version_note(local_aesgcm))
+
+    @staticmethod
+    def _next_v_ts(current_v_ts: int) -> int:
+        """The timestamp for a new version made on this device: now, or one
+        second after the version it replaces if that is not older than now.
+
+        Timestamps are whole seconds. Two changes to a file within one second
+        would otherwise share one, the ledger would look unchanged, and peers
+        would never fetch the second change.
+        """
+        return max(int(time.time()), current_v_ts + 1)
 
     def ingest_file(self, os_filepath, virtual_filepath = None, existing_uuid: bytes = None, existing_v_ts: int = None, override_v_ts : int = None):
         if not os.path.exists(os_filepath):
@@ -323,7 +415,7 @@ class VaultManager:
         if virtual_filepath:
             VaultDatabase.check_path_length(virtual_filepath)
         filesize = os.path.getsize(os_filepath)
-        new_v_ts = override_v_ts if override_v_ts else int(time.time())
+        new_v_ts = override_v_ts if override_v_ts else self._next_v_ts(existing_v_ts or 0)
         chunk_metadata = []
         
         
@@ -625,7 +717,7 @@ class VaultManager:
 
     def delete_file(self, uuid: bytes, v_ts: int, override_v_ts: int = None):
         with self.io_lock:
-            delete_ts = override_v_ts if override_v_ts else int(time.time())
+            delete_ts = override_v_ts if override_v_ts else self._next_v_ts(v_ts)
 
             chunks = self.hashmap.get_meta(uuid, v_ts)
             self.hashmap.add_file(uuid, delete_ts, chunks)
@@ -636,7 +728,7 @@ class VaultManager:
             
     def rename_file(self, uuid: bytes, v_ts: int, new_virtual_path: str, override_v_ts: int = None):
         with self.io_lock:
-            new_v_ts = override_v_ts if override_v_ts else int(time.time())
+            new_v_ts = override_v_ts if override_v_ts else self._next_v_ts(v_ts)
 
             # A local rename can change only the name, never the extension
             # (VaultDatabase.rename_file refuses it before writing anything).
@@ -938,38 +1030,59 @@ class VaultManager:
                     pass
         return summary
 
-    # Category 3 : Extraction (Stream, Preview, Restore)
-    
-    def _worker_decrypt(self, chunk_dict : dict):
-        local_aesgcm = AesGcm(self.dek)
-        iv = chunk_dict.get('iv') 
-        start = chunk_dict.get('start')
-        end = chunk_dict.get('end')
-        ciphertext = self.vaultio.read_cargo(start, end)
-        plaintext = local_aesgcm.decrypt_cipherstream(iv, ciphertext)
-        return plaintext
+    # Category 3 : Extraction (Decrypt, Ghost Mode, Restore)
 
-    def stream_file(self, uuid: bytes, v_ts: int):
-        chunk_array = self.hashmap.get_meta(uuid, v_ts)
-        if not chunk_array:
-            raise FileNotFoundError(f"File ID {uuid.hex()} at {v_ts} not found in your hashmap")
-            
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            for plaintext_chunk in executor.map(self._worker_decrypt, chunk_array):
-                yield plaintext_chunk
+    def decrypt_file(self, uuid: bytes, v_ts: int, write):
+        """Decrypts one version of a file, calling write(plaintext) for each
+        2 MB chunk in order. Read-only; the only place files are decrypted.
 
-    def preview_file(self, uuid: bytes, v_ts: int):
-        meta = self.vaultdb.get_meta(uuid, v_ts)
+        One chunk is in memory at a time, however large the file is. io_lock is
+        held throughout: a defragment in between would move the chunks.
+        """
+        with self.io_lock:
+            chunks = self.hashmap.get_meta(uuid, v_ts)
+            if not chunks:
+                raise FileNotFoundError("The file's chunks are missing from the vault map.")
+            local_aesgcm = AesGcm(self.dek)
+            for chunk in chunks:
+                ciphertext = self.vaultio.read_cargo(chunk['start'], chunk['end'])
+                write(local_aesgcm.decrypt_cipherstream(chunk['iv'], ciphertext))
+
+    def checkout_file(self, uuid: bytes, v_ts: int) -> dict:
+        """Ghost Mode: decrypts one version into a private temporary file, to be
+        opened in another program.
+
+        Returns the arguments of the LOCAL_EDIT task that takes it back:
+        skewer.push(LOCAL_EDIT, **edit) saves the file if it was changed and
+        shreds the copy either way. To drop it instead, shred
+        edit["ghost_filepath"] with edit["ghost_io"].
+        """
+        with self.io_lock:
+            meta = self.vaultdb.get_meta(uuid, v_ts)
         if not meta:
-            raise FileNotFoundError("Metadata missing for requested preview")
-        
-        virtual_path = meta['virtual_path']
-        self.ghostfile = GhostFileIO()
-        ghost_path = self.ghostfile.create_ghost_path(virtual_path)
-        
-        for plaintext_chunk in self.stream_file(uuid, v_ts):
-            self.ghostfile.write_decrypted_chunk(ghost_path, plaintext_chunk)
-        self.ghostfile.launch_file(ghost_path)
+            raise FileNotFoundError("File metadata is missing from the vault.")
+        ghost_io = GhostFileIO()
+        ghost_path = ghost_io.create_ghost_path(os.path.basename(meta['virtual_path']))
+        sha = hashlib.sha256()
+
+        def write(plaintext):
+            sha.update(plaintext)
+            ghost_io.write_decrypted_chunk(ghost_path, plaintext)
+
+        try:
+            self.decrypt_file(uuid, v_ts, write)
+            return {
+                "uuid": uuid,
+                "active_v_ts": v_ts,
+                "ghost_filepath": ghost_path,
+                "ghost_io": ghost_io,
+                "original_hash": sha.digest(),
+                "original_mtime": os.path.getmtime(ghost_path),
+                "original_size": os.path.getsize(ghost_path),
+            }
+        except Exception:
+            ghost_io.wipe_session()               # no half-decrypted copy stays behind
+            raise
 
     def restore_version(self, uuid: bytes, active_v_ts: int, archived_v_ts: int):
         with self.io_lock:
@@ -979,12 +1092,14 @@ class VaultManager:
             if not archived_meta or not archived_chunks:
                 raise FileNotFoundError(f"Archived data missing for UUID {uuid.hex()[:8]}")
 
-            
+            # The restored version must be newer than both the one it replaces
+            # and the archived one it is made from.
+            delete_ts = self._next_v_ts(max(active_v_ts, archived_v_ts))
             if active_v_ts > 0:
-                self.vaultdb.delete_file(uuid, active_v_ts, delete_ts=int(time.time()))
+                self.vaultdb.delete_file(uuid, active_v_ts, delete_ts)
 
             # 2. Duplicate chunks directly (No decryption needed, identical DEK!)
-            new_v_ts = int(time.time()) + 1 # +1 ensures strictly newer than delete_ts
+            new_v_ts = delete_ts + 1
             new_chunks = []
             
             for chunk in archived_chunks:
@@ -1025,7 +1140,7 @@ class VaultManager:
             current_size = os.path.getsize(ghost_filepath)
             current_mtime = os.path.getmtime(ghost_filepath)
             
-            # original_hash is SHA-256 of the file as it was decrypted (gui/controller.py, cli.py).
+            # original_hash is SHA-256 of the file as it was decrypted (checkout_file()).
             sha = hashlib.sha256()
             with open(ghost_filepath, 'rb') as f:
                 for block in iter(lambda: f.read(2 * 1024 * 1024), b""):
@@ -1052,13 +1167,6 @@ class VaultManager:
                 return False
         finally:
             ghost_io.secure_shred(ghost_filepath)
-
-    def download_temp_file(self, chunk_generator, storage_dir: str) -> str:
-            
-        fd, tmp_path = tempfile.mkstemp(dir=storage_dir)
-        os.close(fd) # Close OS descriptor so VaultIO can open it safely
-        VaultIO.write_cargo(tmp_path, chunk_generator)
-        return tmp_path
 
     def fork_conflicted_copy(self, uuid: bytes, active_v_ts: int):
         with self.io_lock:
