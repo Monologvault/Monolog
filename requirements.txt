@@ -1,6 +1,6 @@
 # Runtime dependencies, pinned to the versions the release builds were tested with.
 # liboqs-python 0.15 needs the native liboqs 0.15 library (see README).
-liboqs-python==0.15.0
+liboqs-python==0.17.0
 cryptography==50.0.2
 portalocker==3.2.0
 msgpack==1.1.2
