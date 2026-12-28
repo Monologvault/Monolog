@@ -3,6 +3,7 @@ import re
 import socket
 from monolog import PROTOCOL_VERSION, __version__
 from monolog.crypto_core import hashing
+from monolog.updates import version_tuple
 import time
 
 SYNC_SERVICE = "_monolog-sync._tcp.local."
@@ -32,15 +33,47 @@ def sync_problem(data: dict) -> str:
             f"({__version__}). Update MonoLog on that device.")
 
 
-def _read_version(properties: dict) -> dict:
-    """{"protocol", "version"} from a beacon's TXT record. 0.1.5 and older send
-    neither: protocol 1, version "". Anyone on the network can send a beacon, so
-    only plain numbers are accepted."""
-    def text(field):
-        return (properties.get(field) or b"").decode("ascii", "replace")
-    protocol, version = text(PROTOCOL_FIELD), text(VERSION_FIELD)
+def _is_older(version: str) -> bool:
+    """Is version lower than this app's? A device that sends none counts as 0.1.0."""
+    # As numbers: 0.1.9 is lower than 0.1.10, which it would not be as text.
+    return version_tuple(version or "0.1.0") < version_tuple(__version__)
+
+
+def older_version(data: dict) -> str:
+    """The version to show for a device that runs an older MonoLog but can still
+    sync with this one; '' if it is not older, or if sync_problem() applies."""
+    version = (data or {}).get("version") or ""
+    if not data or sync_problem(data) or not _is_older(version):
+        return ""
+    return version or "0.1.5 or older"          # those releases do not say which one they are
+
+
+def version_notice(data: dict) -> str:
+    """older_version() as a sentence, or ''. Only advice: sync still works."""
+    version = older_version(data)
+    return (f"It runs an older MonoLog ({version}). Sync still works, but it misses the fixes made since. "
+            "Update MonoLog on that device.") if version else ""
+
+
+def _checked(protocol: str, version: str) -> dict:
+    """Anyone on the network can send these, so only plain numbers are accepted.
+    No protocol means 1, no version means ''."""
     return {"protocol": int(protocol) if re.fullmatch(r"[1-9][0-9]{0,3}", protocol) else 1,
             "version": version if re.fullmatch(r"[0-9]{1,4}(\.[0-9]{1,4}){1,3}", version) else ""}
+
+
+def _read_version(properties: dict) -> dict:
+    """{"protocol", "version"} from a beacon's TXT record. 0.1.5 and older send neither."""
+    def text(field):
+        return (properties.get(field) or b"").decode("ascii", "replace")
+    return _checked(text(PROTOCOL_FIELD), text(VERSION_FIELD))
+
+
+def read_device_info(meta: dict) -> dict:
+    """{"protocol", "version"} from the DEVC_ID message of a pairing, for sync_problem().
+    0.1.6 and older send no protocol, and "1.0" as their version whatever they are."""
+    version = str(meta.get("app_version", ""))
+    return _checked(str(meta.get("protocol", "")), "" if version == "1.0" else version)
 
 
 class DesktopDiscover(ServiceListener):
@@ -155,15 +188,20 @@ class DesktopDiscover(ServiceListener):
             
         return filtered_vaults
     
-    def problem_with(self, peer_hash: bytes) -> str:
-        """sync_problem() for a device by its identity hash; '' if it is not online."""
+    def _first(self, check, peer_hash: bytes) -> str:
+        """What check() says about a device by its identity hash; '' if it is not online."""
         wanted = hashing.hash_convert_str(peer_hash)
-        for data in list(self.discovered_vaults.values()):
-            if data.get("ML-DSA-HASH") == wanted:
-                problem = sync_problem(data)
-                if problem:
-                    return problem
-        return ""
+        found = (check(d) for d in list(self.discovered_vaults.values()) if d.get("ML-DSA-HASH") == wanted)
+        return next((text for text in found if text), "")
+
+    def problem_with(self, peer_hash: bytes) -> str:
+        return self._first(sync_problem, peer_hash)
+
+    def older_version_of(self, peer_hash: bytes) -> str:
+        return self._first(older_version, peer_hash)
+
+    def notice_about(self, peer_hash: bytes) -> str:
+        return self._first(version_notice, peer_hash)
 
     def add_service(self, zc, type_, name):
 

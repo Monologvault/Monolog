@@ -232,6 +232,10 @@ class VaultDatabase:
         
         return [(row['uuid'], row['v_ts']) for row in self.cursor.fetchall()]
     
+    def live_v_ts(self, uuid: bytes):
+        """The v_ts of one file's live version, or None if it is deleted or unknown."""
+        return self.db.execute("SELECT MAX(v_ts) FROM files WHERE uuid = ? AND is_active = 1", (uuid,)).fetchone()[0]
+
     @staticmethod
     def file_extension(virtual_path: str) -> str:
         """The extension of the file name at the end of a path, split the way
@@ -249,8 +253,8 @@ class VaultDatabase:
     def rename_file(self, uuid: bytes, v_ts: int, new_v_ts: int, new_virtual_path: str,
                     keep_extension: bool = True) -> str:
         """Renames (or moves) one file: the row at v_ts is archived at new_v_ts and
-        a new active row at new_v_ts gets the new path (with a ' (1)' suffix if the
-        path is taken). Returns the path used.
+        a new active row at new_v_ts gets the new path (with a ' (1)' suffix if
+        another file has it). Returns the path used.
 
         Only the name in front of the extension can change. With keep_extension,
         a new path whose extension differs from the old one (changed, added or
@@ -262,7 +266,11 @@ class VaultDatabase:
             raise ValueError(f"Renaming cannot change a file's extension "
                              f"({self.file_extension(old_meta['virtual_path']) or 'none'})")
 
-        safe_path = self.assign_name(new_virtual_path)
+        # A peer can send the name the file has here already: it renamed the file
+        # and back again, or both devices chose the same name.
+        safe_path = self._normalize_paths(new_virtual_path)[0]
+        if safe_path != old_meta["virtual_path"]:
+            safe_path = self.assign_name(safe_path)
         self.check_path_length(safe_path)
 
         self.delete_file(uuid, v_ts, new_v_ts)

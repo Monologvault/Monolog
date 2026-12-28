@@ -15,6 +15,13 @@ from monolog.system import Opcodes, LocalOpcodes
 from monolog.network import DesktopDiscover, SecureNetworkTransport, TrustedDevicesDatabase
 from monolog.system import PrivateKeyManager
 from monolog.crypto_core import hashing, SasPass, AesGcm, MLKEM
+from monolog import PROTOCOL_VERSION, __version__
+from monolog.network.discovery import read_device_info, sync_problem
+
+
+# How long a cloning device waits for the first data after the PIN. The other device first copies
+# its whole vault file, which takes a slow disk far longer than a normal answer.
+CLONE_PREPARE_SECONDS = 600.0
 
 
 class SecurityError(Exception):
@@ -128,6 +135,7 @@ class NetworkWorker:
 
         #Sync lock and pairing lock
         self.sync_lock = threading.Lock()
+        self.unfinished = set()          # peers whose last session left changes that failed here
         self.pairing_mode = False
 
         #Vault clone setup
@@ -281,7 +289,25 @@ class NetworkWorker:
                 return b""
             iv, ct = AesGcm(self.vault_manager.dek).encrypt_cipherstream(self.vault_id)
             return iv + ct
-    
+
+    def _device_info(self, **extra) -> dict:
+        """What DEVC_ID tells the other device about this one. extra: more keys, such as wants_clone."""
+        return {
+            "device_name": self.local_name,
+            "device_type": self.local_type,
+            "app_version": __version__,
+            "protocol": PROTOCOL_VERSION,
+            "vault_proof": self._generate_vault_proof().hex(),
+            **extra
+        }
+
+    def _refuse_other_protocol(self, peer_meta: dict, transport: SecureNetworkTransport):
+        """Ends a pairing, before any PIN, with a device that could not sync with this one."""
+        problem = sync_problem(read_device_info(peer_meta))
+        if problem:
+            transport.send_message(Opcodes.ID_ERR)
+            raise SecurityError(problem)
+
     def _verify_vault_proof(self, proof_bytes: bytes) -> bool:
         try:
             iv, ct = proof_bytes[:12], proof_bytes[12:]
@@ -661,18 +687,15 @@ class NetworkWorker:
                 transport.send_message(Opcodes.ID_ERR)
                 raise SecurityError("Malformed Metadata payload JSON")
 
+            self._refuse_other_protocol(peer_meta, transport)
+
             #if already has a vault then verify it is the correct one
             if not peer_clone:
                 if not self._verify_vault_proof(bytes.fromhex(peer_proof_hex)):
                     transport.send_message(Opcodes.ID_ERR)
                     raise SecurityError("Vault Proof Failed! Client has a different vault")
                 
-            self_devc_meta = {
-                "device_name": self.local_name,
-                "device_type": self.local_type,
-                "app_version": "1.0",
-                "vault_proof": self._generate_vault_proof().hex()
-            }
+            self_devc_meta = self._device_info()
             transport.send_message(Opcodes.DEVC_ID, json.dumps(self_devc_meta).encode('utf-8'))
             
             # Request Pin out-of-band on Alice's side (To be replaced by UI Thread-Event later)
@@ -760,13 +783,7 @@ class NetworkWorker:
             active_files = self.vault_manager.vaultdb.get_active_files() if getattr(self.vault_manager, 'vaultdb', None) else []
             wants_clone = self.vault_id.startswith(b"PRE_VAULT")
 
-            self_devc_meta = {
-                "device_name": self.local_name,
-                "device_type": self.local_type,
-                "app_version": "1.0",
-                "vault_proof": self._generate_vault_proof().hex(),
-                "wants_clone": wants_clone
-            }
+            self_devc_meta = self._device_info(wants_clone=wants_clone)
             transport.send_message(Opcodes.DEVC_ID, json.dumps(self_devc_meta).encode('utf-8'))
             
             peer_devc_meta_bytes = self._opcode_check(transport.receive_message(), Opcodes.DEVC_ID, transport, Opcodes.ID_ERR)
@@ -782,6 +799,8 @@ class NetworkWorker:
                 transport.send_message(Opcodes.ID_ERR)
                 raise SecurityError("Malformed Metadata payload JSON")
             
+
+            self._refuse_other_protocol(peer_meta, transport)
 
             # Verify Server holds the exact same unlocked .scaf DEK
             if not wants_clone:
@@ -807,7 +826,7 @@ class NetworkWorker:
                     shared_secret = kem.decapsulate(kem_ciph)
 
                     #1. Recieve syncldg
-                    peer_ldg_payload = self._opcode_check(transport.receive_message(10.0), Opcodes.SYNC_LDG, transport, Opcodes.SYNC_ERR)
+                    peer_ldg_payload = self._opcode_check(transport.receive_message(timeout=CLONE_PREPARE_SECONDS), Opcodes.SYNC_LDG, transport, Opcodes.SYNC_ERR)
                     transport.send_message(Opcodes.ACQ_OK)
 
                     kem_aes = AesGcm(shared_secret)
@@ -947,7 +966,7 @@ class NetworkWorker:
             if is_client:
                 # Client audits and pulls first
                 pull_list = self._auditor(peer_unsynced_data, last_seen, is_client)
-                self._fetcher(transport, pull_list, last_seen)
+                errors = self._fetcher(transport, pull_list, last_seen)
                 
                 # Client becomes the Server
                 self._serve_peer_requests(transport)
@@ -956,12 +975,19 @@ class NetworkWorker:
                 self._serve_peer_requests(transport)
                 # Server gets its turn to pull
                 pull_list = self._auditor(peer_unsynced_data, last_seen, is_client)
-                self._fetcher(transport, pull_list, last_seen)
+                errors = self._fetcher(transport, pull_list, last_seen)
 
             # 4. Graceful Teardown
             if self.skewer:
                 self.skewer.task_queue.join()
-            self.peers.update_last_seen(peer_hash, self.vault_id)
+            if errors:
+                # last_seen stays, so this counts as a failed sync here: the auditor
+                # still knows what is unsynced, and auto-sync tries again.
+                self.unfinished.add(peer_hash)
+                print(f"[!] {len(errors)} of the peer's changes could not be applied and stay unsynced: {errors[0]}")
+            else:
+                self.unfinished.discard(peer_hash)
+                self.peers.update_last_seen(peer_hash, self.vault_id)
             transport.send_message(Opcodes.BYE_GRACE)
 
         except Exception as e:
@@ -1113,9 +1139,14 @@ class NetworkWorker:
 
     def _fetcher(self, transport: SecureNetworkTransport, pull_list: dict, last_seen: float = 0.0):
         """Pulls everything the auditor asked for, committing in checkpoints.
+        Returns the errors of the changes that could not be applied to the vault.
 
-        Deletes, renames and forks are pushed to the skewer one by one as
-        before. File data is received into one checkpoint temp file and
+        Each task writes the vault and its ledger row in one commit. A change
+        that fails is therefore still unsynced in the ledger, and the next
+        session asks for it again.
+
+        Deletes and renames are pushed to the skewer one by one. File data is
+        received into one checkpoint temp file and
         committed as a single NET_BATCH whenever the checkpoint fills (by bytes
         or by file count), so N files cost one map write per checkpoint instead
         of one each. A checkpoint boundary only ever falls BETWEEN files: a file
@@ -1123,17 +1154,18 @@ class NetworkWorker:
         """
         checkpoint = _ReceiveCheckpoint(self.dir, self.vault_manager.network_checkpoint_budget())
         failures = []
+        tasks = []
 
         def commit_checkpoint():
             nonlocal failures
             if checkpoint.is_empty() and not failures:
                 return
             temp_path, specs, length = checkpoint.seal()
-            self.skewer.push(
+            tasks.append(self.skewer.push(
                 LocalOpcodes.NET_BATCH,
                 temp_path=temp_path, specs=specs, length=length,
                 failures=failures, last_seen=last_seen
-            )
+            ))
             failures = []
             # Wait for the commit, so checkpoint files never pile up on disk.
             self.skewer.task_queue.join()
@@ -1142,25 +1174,26 @@ class NetworkWorker:
             for p_uuid, data in pull_list.items():
                 p_action = data["action"]
                 needs_meta = data["needs_meta"]
-                is_fork_loser = data["is_fork_loser"]
                 p_data_ts = data["p_data_ts"]
                 p_meta_ts = data["p_meta_ts"]
-                l_data_ts = data["l_data_ts"]
                 l_meta_ts = data["l_meta_ts"]
                 l_is_del = data["l_is_del"]
                 l_live_v_ts = data.get("l_live_v_ts")
 
-                # 0. FORK PROTECTION: Save unseen local edit as a Conflicted Copy first
-                if is_fork_loser and not l_is_del and l_meta_ts > 0:
-                    self.skewer.push(LocalOpcodes.LOCAL_FORK, uuid=p_uuid, active_v_ts=l_meta_ts)
+                # 0. FORK PROTECTION: an unseen local edit is kept as a Conflicted Copy,
+                #    in the same commit as the peer's change that replaces it
+                keep_copy = data["is_fork_loser"] and not l_is_del and l_meta_ts > 0
 
                 # 1. DELETIONS (Network Bypass)
                 if p_action == self.ledger.ACTION_DELETE:
-                    self.skewer.push(LocalOpcodes.NET_DEL, uuid=p_uuid, local_v_ts=l_meta_ts, remote_v_ts=p_meta_ts)
-                    self.skewer.push(
-                        LocalOpcodes.LOCAL_MARK_SYNC,
-                        uuid=p_uuid, data_ts=p_data_ts, meta_ts=p_meta_ts, is_del=True
-                    )
+                    tasks.append(self.skewer.push(
+                        LocalOpcodes.NET_DEL,
+                        uuid=p_uuid,
+                        local_v_ts=l_live_v_ts,
+                        remote_v_ts=p_meta_ts,
+                        data_ts=p_data_ts,
+                        keep_copy=keep_copy
+                    ))
                     continue
 
                 # 2. REQUEST DATA OR METADATA FROM PEER
@@ -1183,18 +1216,14 @@ class NetworkWorker:
 
                     # SCENARIO A: METADATA RENAME ONLY
                     if header_file.get("type") == "rename":
-                        self.skewer.push(
+                        tasks.append(self.skewer.push(
                             LocalOpcodes.NET_META,
                             uuid=p_uuid,
-                            local_v_ts=l_meta_ts,
+                            local_v_ts=l_live_v_ts,
                             remote_v_ts=p_meta_ts,
                             new_virtual_path=header_file["v_path"]
-                        )
+                        ))
                         transport.send_message(Opcodes.ACQ_OK)
-                        self.skewer.push(
-                            LocalOpcodes.LOCAL_MARK_SYNC,
-                            uuid=p_uuid, data_ts=l_data_ts, meta_ts=p_meta_ts, is_del=False
-                        )
 
                     # SCENARIO B: FULL FILE DATA TRANSFER, INTO THE CHECKPOINT
                     elif header_file.get("type") == "data_header":
@@ -1244,6 +1273,7 @@ class NetworkWorker:
                             "created_at": header_file.get("created_at"),
                             "chunks": chunks,
                             "synced": (p_data_ts, final_meta_ts, False),
+                            "keep_copy": keep_copy,
                         })
                         if checkpoint.full():
                             commit_checkpoint()
@@ -1265,9 +1295,9 @@ class NetworkWorker:
         finally:
             checkpoint.discard()
 
-        if self.skewer:
-            self.skewer.task_queue.join()
+        errors = [e for e in [task.exception() for task in tasks] if e is not None]
         transport.send_message(Opcodes.SYNC_NUL)
+        return errors
 
 
     def _serve_peer_requests(self, transport: SecureNetworkTransport):

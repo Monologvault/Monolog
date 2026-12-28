@@ -1,0 +1,3 @@
+# Signatures and checksums are over exact bytes: never change line endings in these.
+*.pem -text
+*.sig binary

@@ -7,11 +7,12 @@ import concurrent.futures
 import threading
 import portalocker
 from collections import deque
+from contextlib import contextmanager
 
 from monolog import __version__, vaultformat
 from monolog.crypto_core import MfaKdf, AesGcm
 from monolog.vaultmap import VaultMap, VaultDatabase
-from monolog.system import VaultIO, GhostFileIO, IDGenerator, TransferProgress
+from monolog.system import VaultIO, GhostFileIO, CopyInUseError, IDGenerator, TransferProgress
 from monolog.secure_erase import wipe, lock_memory, unlock_memory
 from monolog.daemons import SyncLedger
 from monolog.daemons.syncledger import ledger_path_for, adopt_legacy_ledger
@@ -27,6 +28,8 @@ class VaultManager:
         self.io_lock = threading.RLock()
         #==================================
         self.progress = TransferProgress()
+        # Files that are open for editing: {path of the decrypted copy: its checkout_file() dict}.
+        self._checkouts = {}
         # Failure countdown for peer files this vault has no row for yet.
         self._absent_sync_state = {}
         # Size of the last metadata map written, for sizing network checkpoints.
@@ -398,6 +401,25 @@ class VaultManager:
             self.vaultio.atomic_map_swap(iv_identifier, identifier_ct, nmap_P, nmap_iv,
                                          nmap_ciphertext + self.version_note(local_aesgcm))
 
+    @contextmanager
+    def _commit(self):
+        """One change to the vault: everything done inside is saved together, the
+        map and the ledger, or nothing is. The caller holds io_lock.
+
+        If anything fails, the ledger rows go back to what they were and the
+        maps are read again from the last one on disk. So the ledger never says
+        that a change was made (or synced) which is not in the vault.
+        """
+        self.ledger.begin_batch()
+        try:
+            yield
+            self.sync_map_to_disc()
+            self.ledger.commit_batch()
+        except Exception:
+            self.ledger.rollback_batch()
+            self._load_state_from_disc()
+            raise
+
     @staticmethod
     def _next_v_ts(current_v_ts: int) -> int:
         """The timestamp for a new version made on this device: now, or one
@@ -437,7 +459,6 @@ class VaultManager:
                     original_created_at = old_meta["created_at"]
                     if not virtual_filepath:
                         virtual_filepath = old_meta["virtual_path"]
-                    self.vaultdb.delete_file(uuid, existing_v_ts, new_v_ts)
                 else:
                     uuid = IDGenerator.generate_file_id()
                     action = self.ledger.ACTION_INGEST
@@ -451,17 +472,22 @@ class VaultManager:
                         "end" : end_byte        
                     })
                 
-                self.hashmap.add_file(uuid, new_v_ts, chunk_metadata)
-                
-                meta_dict = {
-                    "size_bytes" : filesize,
-                    "created_at" : original_created_at, 
-                    "is_active" : True
-                }
-                self.vaultdb.inmo_file(uuid, new_v_ts, virtual_filepath, meta_dict)
-                self.ledger.append_event(uuid, new_v_ts, action)
-
-                self.sync_map_to_disc()
+                # The whole file is in the vault now. Only here does it replace the
+                # old version: a full disk or an unreadable source fails above, and
+                # the vault still has what it had.
+                with self._commit():
+                    if action == self.ledger.ACTION_EDIT and old_meta["is_active"]:
+                        self.vaultdb.delete_file(uuid, existing_v_ts, new_v_ts)
+                    self.hashmap.add_file(uuid, new_v_ts, chunk_metadata)
+                    
+                    meta_dict = {
+                        "size_bytes" : filesize,
+                        "created_at" : original_created_at, 
+                        "is_active" : True
+                    }
+                    self.vaultdb.inmo_file(uuid, new_v_ts, virtual_filepath, meta_dict)
+                    self.ledger.append_event(uuid, new_v_ts, action, flush=False)
+                return uuid, new_v_ts
 
     # ----- Batch folder ingestion ---------------------------------------
 
@@ -715,19 +741,18 @@ class VaultManager:
 
         return summary
 
-    def delete_file(self, uuid: bytes, v_ts: int, override_v_ts: int = None):
-        with self.io_lock:
-            delete_ts = override_v_ts if override_v_ts else self._next_v_ts(v_ts)
+    def delete_file(self, uuid: bytes, v_ts: int):
+        with self.io_lock, self._commit():
+            self._mark_deleted(uuid, v_ts, self._next_v_ts(v_ts))
 
-            chunks = self.hashmap.get_meta(uuid, v_ts)
-            self.hashmap.add_file(uuid, delete_ts, chunks)
-            
-            self.vaultdb.delete_file(uuid, v_ts, delete_ts)
-            self.ledger.append_event(uuid, delete_ts, self.ledger.ACTION_DELETE,)   
-            self.sync_map_to_disc()
-            
+    def _mark_deleted(self, uuid: bytes, v_ts: int, delete_ts: int):
+        """Moves one version to the Recycle Bin, dated delete_ts; the caller commits."""
+        self.hashmap.add_file(uuid, delete_ts, self.hashmap.get_meta(uuid, v_ts))
+        self.vaultdb.delete_file(uuid, v_ts, delete_ts)
+        self.ledger.append_event(uuid, delete_ts, self.ledger.ACTION_DELETE, flush=False)
+
     def rename_file(self, uuid: bytes, v_ts: int, new_virtual_path: str, override_v_ts: int = None):
-        with self.io_lock:
+        with self.io_lock, self._commit():
             new_v_ts = override_v_ts if override_v_ts else self._next_v_ts(v_ts)
 
             # A local rename can change only the name, never the extension
@@ -740,9 +765,50 @@ class VaultManager:
             chunks = self.hashmap.get_meta(uuid, v_ts)
             self.hashmap.add_file(uuid, new_v_ts, chunks)
             
-            self.ledger.append_event(uuid, new_v_ts, self.ledger.ACTION_RENAME)              
-            self.sync_map_to_disc()
+            self.ledger.append_event(uuid, new_v_ts, self.ledger.ACTION_RENAME, flush=False)
             return final_path                        # with a ' (1)' suffix if the name was taken
+
+    # ----- A peer's rename or delete -------------------------------------
+    # The auditor compared the ledgers when the session began. Until its answer
+    # is carried out here, this device may have changed the file again: saved
+    # it, renamed it, deleted it. Then the newer of the two changes stands, as
+    # if the auditor had seen both.
+
+    def _stands_against(self, uuid: bytes, live_v_ts, seen_v_ts: int, remote_v_ts: int) -> bool:
+        """True if a peer's change, dated remote_v_ts, must not be applied: the file
+        was deleted, made local only or changed later than that on this device
+        since the auditor saw it at seen_v_ts. Its ledger row stays as it is, so
+        the next session settles it."""
+        if live_v_ts is None or self.is_local_only(uuid):
+            return True
+        return live_v_ts != seen_v_ts and self.ledger.ledger[uuid][1] > remote_v_ts
+
+    def apply_peer_rename(self, uuid: bytes, seen_v_ts: int, remote_v_ts: int, new_virtual_path: str) -> bool:
+        """NET_META. False if this device's own change stands instead (_stands_against)."""
+        with self.io_lock:
+            live_v_ts = self.vaultdb.live_v_ts(uuid)
+            if self._stands_against(uuid, live_v_ts, seen_v_ts, remote_v_ts):
+                return False
+            self.rename_file(uuid, live_v_ts, new_virtual_path, override_v_ts=remote_v_ts)
+            return True
+
+    def apply_peer_delete(self, uuid: bytes, seen_v_ts: int, remote_v_ts: int, data_ts: int, keep_copy: bool) -> bool:
+        """NET_DEL. False if this device's own change stands instead (_stands_against).
+
+        keep_copy: the auditor found contents here that the peer never had, so
+        they stay as "name (Conflicted Copy)", in the same commit.
+        """
+        with self.io_lock:
+            live_v_ts = self.vaultdb.live_v_ts(uuid)
+            if self._stands_against(uuid, live_v_ts, seen_v_ts, remote_v_ts):
+                return False
+            edited_since = live_v_ts != seen_v_ts and self.ledger.ledger[uuid][0] > seen_v_ts
+            with self._commit():
+                if keep_copy or edited_since:
+                    self._keep_conflicted_copy(uuid, live_v_ts)
+                self._mark_deleted(uuid, live_v_ts, remote_v_ts)
+                self.ledger.mark_synced(uuid, data_ts, remote_v_ts, is_del=True, flush=False)
+            return True
 
     def ingest_network_payload(self, tmp_filepath: str, virtual_filepath: str, uuid: bytes, remote_v_ts: int, local_v_ts: int, incoming_hashmap: list, created_at: int = None):
         try:
@@ -937,6 +1003,7 @@ class VaultManager:
               "created_at":   int or None,
               "chunks":       [{iv, start, end}, ...],   # offsets inside temp_path
               "synced":       (data_ts, meta_ts, is_del),
+              "keep_copy":    bool,         # contents here the peer never had: keep them as a conflicted copy
             }
 
         failures is [(uuid, remote_meta_ts), ...] for pulls that failed during
@@ -947,6 +1014,8 @@ class VaultManager:
         is deferred rather than applied: its bytes are orphaned for VACUUM, its
         ledger row stays unsynced, and the next session's auditor -- the one
         place that resolves conflicts -- decides again from the real state.
+        The exception is a file whose contents changed on both devices, see
+        _settle_conflict().
         """
         summary = {"files": 0, "ingested": 0, "edited": 0, "bytes": 0,
                    "deferred": 0, "refused": 0, "failed": len(failures)}
@@ -959,16 +1028,18 @@ class VaultManager:
                 self.ledger.begin_batch()
                 try:
                     for spec in specs:
-                        uuid = spec["uuid"]
-                        remote_v_ts = spec["remote_v_ts"]
-                        live_v_ts = live_uuids.get(uuid)
+                        live_v_ts = live_uuids.get(spec["uuid"])
 
-                        if self.vaultdb.get_sync_state(uuid) == VaultDatabase.SYNC_LOCAL:
+                        if self.is_local_only(spec["uuid"]):
                             summary["refused"] += 1
                             continue
                         if live_v_ts != spec.get("l_live_v_ts"):
-                            summary["deferred"] += 1
-                            continue
+                            spec = self._settle_conflict(spec, live_v_ts)
+                            if spec is None:
+                                summary["deferred"] += 1
+                                continue
+                            live_v_ts = live_uuids.get(spec["uuid"])
+                        uuid, remote_v_ts = spec["uuid"], spec["remote_v_ts"]
                         try:
                             VaultDatabase.check_path_length(spec["virtual_path"] + " (999)")
                         except ValueError:
@@ -980,6 +1051,8 @@ class VaultManager:
                         size_bytes = sum(c["end"] - c["start"] for c in spec["chunks"])
 
                         if live_v_ts is not None:
+                            if spec.get("keep_copy"):
+                                self._keep_conflicted_copy(uuid, live_v_ts)
                             old_meta = self.vaultdb.get_meta(uuid, live_v_ts)
                             created_at = ((old_meta or {}).get("created_at")
                                           or spec.get("created_at") or remote_v_ts)
@@ -1030,6 +1103,33 @@ class VaultManager:
                     pass
         return summary
 
+    def _settle_conflict(self, spec: dict, live_v_ts):
+        """A file of a checkpoint that changed on this device after the audit.
+        Returns the spec to commit in its place, or None to defer it.
+
+        Deferring is right as long as only one device changed the contents. If
+        both did, it would lose one of the two: the session ends by moving
+        last_seen past both changes, so the next auditor would take the older
+        one for synced and overwrite it. It is settled here as the auditor
+        settles it: the newer contents keep the file, the older ones become a
+        new file, "name (Conflicted Copy)".
+        """
+        data_ts, meta_ts, _is_del = spec["synced"]
+        row = self.ledger.ledger.get(spec["uuid"])
+        if row is None or row[0] == data_ts:                    # forgotten, or here already through another peer
+            return None
+        if live_v_ts is not None:
+            if row[0] <= (spec.get("l_live_v_ts") or 0):        # only renamed here
+                return None
+            if data_ts >= row[0]:                               # the peer's are newer
+                return {**spec, "keep_copy": True}
+        elif meta_ts > row[1]:                                  # deleted here, but before the peer's change
+            return None
+        stem, ext = os.path.splitext(spec["virtual_path"])
+        now = int(time.time())
+        return {**spec, "uuid": IDGenerator.generate_file_id(), "remote_v_ts": now, "synced": (now, now, False),
+                "virtual_path": f"{stem} (Conflicted Copy){ext}"}
+
     # Category 3 : Extraction (Decrypt, Ghost Mode, Restore)
 
     def decrypt_file(self, uuid: bytes, v_ts: int, write):
@@ -1048,21 +1148,46 @@ class VaultManager:
                 ciphertext = self.vaultio.read_cargo(chunk['start'], chunk['end'])
                 write(local_aesgcm.decrypt_cipherstream(chunk['iv'], ciphertext))
 
+    @property
+    def is_running(self) -> bool:
+        """True while a file of this vault is open for editing in another program.
+
+        The skewer then refuses every operation the user can start, except
+        saving that file (LOCAL_EDIT). A sync goes on: it works on the vault,
+        not on the decrypted copy, and reingest_edit() handles what it changed.
+        """
+        return bool(self._checkouts)
+
+    def open_files(self) -> list:
+        """The vault paths of the files that are open for editing."""
+        return [edit["virtual_path"] for edit in list(self._checkouts.values())]
+
     def checkout_file(self, uuid: bytes, v_ts: int) -> dict:
         """Ghost Mode: decrypts one version into a private temporary file, to be
-        opened in another program.
+        opened in another program. The file is open (is_running) from here on.
 
         Returns the arguments of the LOCAL_EDIT task that takes it back:
-        skewer.push(LOCAL_EDIT, **edit) saves the file if it was changed and
-        shreds the copy either way. To drop it instead, shred
-        edit["ghost_filepath"] with edit["ghost_io"].
+        skewer.push(LOCAL_EDIT, **edit) saves the file if it was changed, then
+        shreds the copy and closes the file. If that fails, the copy and the
+        open file stay, and the same push can be made again. close_checkout(edit)
+        drops the copy without saving.
         """
         with self.io_lock:
             meta = self.vaultdb.get_meta(uuid, v_ts)
         if not meta:
             raise FileNotFoundError("File metadata is missing from the vault.")
+        if any(edit["uuid"] == uuid for edit in list(self._checkouts.values())):
+            raise RuntimeError(f"{os.path.basename(meta['virtual_path'])} is already open.")
         ghost_io = GhostFileIO()
         ghost_path = ghost_io.create_ghost_path(os.path.basename(meta['virtual_path']))
+        edit = {
+            "uuid": uuid,
+            "active_v_ts": v_ts,
+            "virtual_path": meta["virtual_path"],
+            "ghost_filepath": ghost_path,
+            "ghost_io": ghost_io,
+        }
+        self._checkouts[ghost_path] = edit
         sha = hashlib.sha256()
 
         def write(plaintext):
@@ -1071,122 +1196,164 @@ class VaultManager:
 
         try:
             self.decrypt_file(uuid, v_ts, write)
-            return {
-                "uuid": uuid,
-                "active_v_ts": v_ts,
-                "ghost_filepath": ghost_path,
-                "ghost_io": ghost_io,
-                "original_hash": sha.digest(),
-                "original_mtime": os.path.getmtime(ghost_path),
-                "original_size": os.path.getsize(ghost_path),
-            }
+            edit["original_hash"] = sha.digest()
+            edit["original_mtime"] = os.path.getmtime(ghost_path)
+            edit["original_size"] = os.path.getsize(ghost_path)
+            return edit
         except Exception:
+            self._checkouts.pop(ghost_path, None)
             ghost_io.wipe_session()               # no half-decrypted copy stays behind
             raise
 
-    def restore_version(self, uuid: bytes, active_v_ts: int, archived_v_ts: int):
+    def close_checkout(self, edit: dict):
+        """Shreds the decrypted copy, and the file is no longer open. Unsaved edits are dropped.
+
+        Raises CopyInUseError, and changes nothing, while another program has the copy open.
+        """
+        edit["ghost_io"].wipe_session()
+        self._checkouts.pop(edit["ghost_filepath"], None)
+
+    def restore_version(self, uuid: bytes, archived_v_ts: int) -> int:
+        """Brings a deleted file back as a new version (LOCAL_RESTORE). Returns its v_ts.
+
+        Only a deleted file can be restored. If the file is in the vault, this
+        raises FileExistsError and changes nothing: a sync can bring a file back
+        while the list of deleted files is still on the screen, and the old
+        contents would then replace the newer ones.
+        """
         with self.io_lock:
+            live_v_ts = self.vaultdb.live_v_ts(uuid)
+            if live_v_ts is not None:
+                path = self.vaultdb.get_meta(uuid, live_v_ts)["virtual_path"]
+                raise FileExistsError(f"{path} is in the vault. Only a deleted file can be restored")
+
             archived_meta = self.vaultdb.get_meta(uuid, archived_v_ts)
             archived_chunks = self.hashmap.get_meta(uuid, archived_v_ts)
-            
             if not archived_meta or not archived_chunks:
                 raise FileNotFoundError(f"Archived data missing for UUID {uuid.hex()[:8]}")
 
-            # The restored version must be newer than both the one it replaces
-            # and the archived one it is made from.
-            delete_ts = self._next_v_ts(max(active_v_ts, archived_v_ts))
-            if active_v_ts > 0:
-                self.vaultdb.delete_file(uuid, active_v_ts, delete_ts)
+            new_v_ts = self._next_v_ts(archived_v_ts)
+            with self._commit():
+                # The encrypted chunks are copied as they are: the key is the same.
+                new_chunks = []
+                for chunk in archived_chunks:
+                    raw_ct = self.vaultio.read_cargo(chunk['start'], chunk['end'])
+                    start_byte = self.vaultio.get_eof()
+                    self.vaultio.append_cargo(raw_ct)
+                    new_chunks.append({
+                        "iv": chunk['iv'],
+                        "start": start_byte,
+                        "end": start_byte + len(raw_ct)
+                    })
+                self.hashmap.add_file(uuid, new_v_ts, new_chunks)
 
-            # 2. Duplicate chunks directly (No decryption needed, identical DEK!)
-            new_v_ts = delete_ts + 1
-            new_chunks = []
-            
-            for chunk in archived_chunks:
-                raw_ct = self.vaultio.read_cargo(chunk['start'], chunk['end'])
-                start_byte = self.vaultio.get_eof()
-                end_byte = start_byte + len(raw_ct)
-                
-                self.vaultio.append_cargo(raw_ct)
-                new_chunks.append({
-                    "iv": chunk['iv'],
-                    "start": start_byte,
-                    "end": end_byte
+                # Without the '.del_' ending, and with a free name if another file has it now.
+                base_name = archived_meta['virtual_path'].split('.del_')[0]
+                self.vaultdb.inmo_file(uuid, new_v_ts, self.vaultdb.assign_name(base_name), {
+                    "size_bytes": archived_meta['size_bytes'],
+                    "created_at": archived_meta['created_at'],
+                    "is_active": True
                 })
-
-            # 3. Save to DB and Hashmap
-            self.hashmap.add_file(uuid, new_v_ts, new_chunks)
-            
-            meta_dict = {
-                "size_bytes": archived_meta['size_bytes'],
-                "created_at": archived_meta['created_at'],
-                "is_active": True
-            }
-            
-            # Strip '.del_' suffix if present, and assign safe name to avoid overwrites
-            base_name = archived_meta['virtual_path'].split('.del_')[0]
-            safe_path = self.vaultdb.assign_name(base_name)
-            
-            self.vaultdb.inmo_file(uuid, new_v_ts, safe_path, meta_dict)
-            self.ledger.append_event(uuid, new_v_ts, self.ledger.ACTION_EDIT)
-            self.sync_map_to_disc()
+                self.ledger.append_event(uuid, new_v_ts, self.ledger.ACTION_EDIT, flush=False)
             return new_v_ts
 
-    def reingest_edit(self, ghost_filepath: str, original_hash: bytes, original_mtime: float, original_size: int, uuid: bytes, active_v_ts: int, ghost_io):
-        try:
-            if not os.path.exists(ghost_filepath):
-                raise FileNotFoundError(f"The edited copy is gone, so nothing was saved: {ghost_filepath}")
+    def reingest_edit(self, ghost_filepath: str, original_hash: bytes, original_mtime: float, original_size: int, uuid: bytes, active_v_ts: int, ghost_io, virtual_path: str = "/edited_file"):
+        """Takes a checked-out file back (LOCAL_EDIT). Returns the vault path the
+        edits were saved under, or None if there was nothing to save.
 
-            current_size = os.path.getsize(ghost_filepath)
-            current_mtime = os.path.getmtime(ghost_filepath)
-            
-            # original_hash is SHA-256 of the file as it was decrypted (checkout_file()).
-            sha = hashlib.sha256()
+        The copy is shredded only once its edits are in the vault. If saving
+        fails, the copy stays, the file stays open and the error says why. A
+        CopyInUseError means the edits are safe and only the copy is left.
+        """
+        if not os.path.exists(ghost_filepath):
+            raise FileNotFoundError(f"The edited copy is gone, so nothing was saved: {ghost_filepath}")
+
+        current_size = os.path.getsize(ghost_filepath)
+        current_mtime = os.path.getmtime(ghost_filepath)
+        
+        # original_hash is SHA-256 of the file as it was decrypted (checkout_file()).
+        sha = hashlib.sha256()
+        try:
             with open(ghost_filepath, 'rb') as f:
                 for block in iter(lambda: f.read(2 * 1024 * 1024), b""):
                     sha.update(block)
-            content_changed = not hmac.compare_digest(sha.digest(), original_hash)
+        except PermissionError as exc:
+            raise PermissionError("Not saved yet: another program does not let MonoLog read the file. "
+                                  "Close it there, then save again.") from exc
+        content_changed = not hmac.compare_digest(sha.digest(), original_hash)
+        touched = (current_size != original_size) or (current_mtime > original_mtime)
 
-            is_changed = content_changed or (current_size != original_size) or (current_mtime > original_mtime)
-
-            if is_changed:
-                old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
-                v_path = old_meta["virtual_path"] if old_meta else "/edited_file"
-                print(f"\n[*] Changes detected in [{v_path}]! (Hash/Size/Time modified)")
-                print("[*] Re-ingesting into Vault...")
-                self.ingest_file(
-                    os_filepath=ghost_filepath,
-                    virtual_filepath=v_path,
-                    existing_uuid=uuid,
-                    existing_v_ts=active_v_ts
-                )
-                print("[+] File updated successfully!")
-                return True
+        saved_as = None
+        with self.io_lock:
+            live_v_ts = self.vaultdb.live_v_ts(uuid)
+            if content_changed or (touched and live_v_ts == active_v_ts):
+                print("\n[*] Changes detected in Ghost File! Re-ingesting into Vault...")
+                new_uuid, new_v_ts, saved_as = self._save_edit(
+                    ghost_filepath, original_hash, uuid, active_v_ts, live_v_ts, virtual_path)
+                # Another save of the same copy (see CopyInUseError) builds on this one.
+                self._checkouts.get(ghost_filepath, {}).update(
+                    uuid=new_uuid, active_v_ts=new_v_ts, virtual_path=saved_as, original_hash=sha.digest(),
+                    original_mtime=current_mtime, original_size=current_size)
+                print(f"[+] Saved as {saved_as}")
             else:
-                print("\n[*] No changes detected in Ghost File (Hash, Size, and Time are identical).")
-                return False
-        finally:
-            ghost_io.secure_shred(ghost_filepath)
+                print("\n[*] No changes detected in Ghost File.")
+        try:
+            self.close_checkout({"ghost_filepath": ghost_filepath, "ghost_io": ghost_io})
+        except CopyInUseError:
+            raise CopyInUseError((f"Saved in the vault as {saved_as}. " if saved_as else "Nothing new to save. ")
+                                 + "The decrypted copy is still open in another program: close it there, "
+                                   "then save again.") from None
+        return saved_as
+
+    def _save_edit(self, ghost_filepath: str, original_hash: bytes, uuid: bytes, active_v_ts: int, live_v_ts, opened_path: str) -> tuple:
+        """Saves an edited copy; the caller holds io_lock. Returns (uuid, v_ts, path).
+
+        A sync may have changed the file while it was open (live_v_ts is no
+        longer active_v_ts). The edits are then kept as the auditor keeps them:
+
+        * renamed on the other device : a new version, under the new name
+        * edited on the other device  : a new file, "name (Conflicted Copy)"
+        * deleted on the other device : the edit is newer, so the file comes back
+        """
+        if live_v_ts is None:
+            gone_v_ts = self.ledger.ledger[uuid][1]             # when it was deleted
+            path = self.vaultdb.assign_name(opened_path)
+            return *self.ingest_file(ghost_filepath, path, existing_uuid=uuid, existing_v_ts=gone_v_ts), path
+
+        if live_v_ts != active_v_ts:
+            live = hashlib.sha256()
+            self.decrypt_file(uuid, live_v_ts, live.update)
+            if not hmac.compare_digest(live.digest(), original_hash):
+                stem, ext = os.path.splitext(opened_path)
+                path = self.vaultdb.assign_name(f"{stem} (Conflicted Copy){ext}")
+                return *self.ingest_file(ghost_filepath, path), path
+
+        path = self.vaultdb.get_meta(uuid, live_v_ts)["virtual_path"]
+        return *self.ingest_file(ghost_filepath, path, existing_uuid=uuid, existing_v_ts=live_v_ts), path
 
     def fork_conflicted_copy(self, uuid: bytes, active_v_ts: int):
-        with self.io_lock:
-            old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
-            if not old_meta:
-                return
-            stem, ext = os.path.splitext(old_meta['virtual_path'])
-            self._duplicate_file(uuid, active_v_ts, f"{stem} (Conflicted Copy){ext}")
+        with self.io_lock, self._commit():
+            self._keep_conflicted_copy(uuid, active_v_ts)
+
+    def _keep_conflicted_copy(self, uuid: bytes, active_v_ts: int):
+        """Copies one version to "name (Conflicted Copy)", a new file; the caller commits."""
+        old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
+        if not old_meta:
+            return
+        stem, ext = os.path.splitext(old_meta['virtual_path'])
+        self._duplicate_file(uuid, active_v_ts, f"{stem} (Conflicted Copy){ext}")
 
     def copy_file(self, uuid: bytes, active_v_ts: int, new_virtual_path: str):
         """Copy and Paste inside the vault (LOCAL_COPY). The copy is a new file
         with its own UUID; a taken name gets a ' (1)' suffix. Returns the new UUID."""
-        with self.io_lock:
+        with self.io_lock, self._commit():
             new_uuid = self._duplicate_file(uuid, active_v_ts, new_virtual_path)
             if new_uuid is None:
                 raise FileNotFoundError("The file to copy is no longer in the vault")
             return new_uuid
 
     def _duplicate_file(self, uuid: bytes, active_v_ts: int, target_path: str):
-        """Shared by fork_conflicted_copy and copy_file; the caller holds io_lock.
+        """Shared by _keep_conflicted_copy and copy_file; the caller commits.
         Appends a copy of the file's encrypted chunks under a new UUID."""
         old_meta = self.vaultdb.get_meta(uuid, active_v_ts)
         old_chunks = self.hashmap.get_meta(uuid, active_v_ts)
@@ -1219,6 +1386,5 @@ class VaultManager:
         }
         self.hashmap.add_file(new_uuid, new_ts, new_chunks)
         self.vaultdb.inmo_file(new_uuid, new_ts, new_path, meta_dict)
-        self.ledger.append_event(new_uuid, new_ts, self.ledger.ACTION_INGEST)
-        self.sync_map_to_disc()
+        self.ledger.append_event(new_uuid, new_ts, self.ledger.ACTION_INGEST, flush=False)
         return new_uuid

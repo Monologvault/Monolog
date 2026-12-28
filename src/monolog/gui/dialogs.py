@@ -5,7 +5,7 @@ import os
 from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QScrollArea,
+    QAbstractItemView, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QScrollArea,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -537,6 +537,22 @@ class MessageDialog(SheetDialog):
         ok.setDefault(True)
 
 
+class OlderPeersDialog(SheetDialog):
+    """Trusted devices that still sync but run an older MonoLog. names: ["Laptop (0.1.3)", ...]"""
+
+    def __init__(self, parent, names):
+        many = len(names) > 1
+        super().__init__(parent, "Older MonoLog on your devices" if many else "Older MonoLog on your device", width=440)
+        self.add_text("\n".join(names), gap_after=12)
+        self.add_text(f"Sync still works, but {'these devices miss' if many else 'this device misses'} the fixes made "
+                      f"since. Please update MonoLog there.", gap_after=16)
+        self.dont_show = QCheckBox("Don't show this again")
+        self.body.addWidget(self.dont_show)
+        ok = self.add_button("OK", "primary")
+        ok.clicked.connect(self.accept)
+        ok.setDefault(True)
+
+
 class AboutDialog(SheetDialog):
     """Version, copyright, license and where the source is (the AGPL's "Appropriate Legal Notices")."""
 
@@ -636,22 +652,76 @@ class TextInputDialog(SheetDialog):
 
 
 class EditSessionDialog(SheetDialog):
-    """The GUI version of the CLI's 'save your edits, close the editor, press Enter'."""
+    """The GUI version of the CLI's 'save your edits, close the editor, press Enter'.
+
+    With the automatic save on, it only says that the file is open: MonoLog saves
+    it by itself once the program has closed it (see VaultController._watch_open_files).
+    The buttons come back when MonoLog cannot tell that, or when saving failed."""
 
     saveRequested = Signal()
     discardRequested = Signal()
+    autoSaveChanged = Signal(bool)
 
-    def __init__(self, parent, name: str):
-        super().__init__(parent, f"Editing {name}",
-                         "The file is open in its default app. Save your changes there and close it, "
-                         "then come back here.")
+    def __init__(self, parent, name: str, can_auto_save: bool = False, auto_save: bool = False):
+        super().__init__(parent, " ", " ")
+        self.name = name
         self.setModal(False)
-        self.add_text("Unchanged files are left as they are. The decrypted copy is shredded either way.",
-                      "dialogSubtitle", gap_after=0)
-        discard = self.add_button("Close without saving", left=True)
-        save = self.add_button("Save to vault", "primary")
-        discard.clicked.connect(lambda: (self.discardRequested.emit(), self.reject()))
-        save.clicked.connect(lambda: (self.saveRequested.emit(), self.accept()))
+        self.note = self.add_text("Until then the vault keeps syncing, but takes no other changes. The decrypted copy "
+                                  "is shredded once the file is saved or closed.", "dialogSubtitle", gap_after=14)
+        self.auto_save = QCheckBox("Save automatically when I close the file")
+        self.auto_save.setVisible(can_auto_save)
+        self.auto_save.setChecked(can_auto_save and auto_save)
+        self.auto_save.toggled.connect(self.autoSaveChanged)
+        self.body.addWidget(self.auto_save)
+        self.discard_button = self.add_button("Close without saving", left=True)
+        self.save_button = self.add_button("Save to vault", "primary")
+        self.discard_button.clicked.connect(lambda: (self.discardRequested.emit(), self.reject()))
+        self.save_button.clicked.connect(self.save)
+        self.failed = False                 # saving failed: the user decides from here on
+        self._shown = None
+        self.show_state()
+
+    def save(self):
+        self.saveRequested.emit()
+        self.accept()
+
+    def set_auto_save(self, on: bool):
+        """The choice was made in the box of another open file."""
+        self.auto_save.blockSignals(True)
+        self.auto_save.setChecked(on)
+        self.auto_save.blockSignals(False)
+        self.show_state()
+
+    def show_state(self, unsure: bool = False):
+        """unsure: MonoLog cannot tell whether the program still has the file open."""
+        waits = self.auto_save.isChecked() and not self.failed
+        state = (waits, unsure)
+        if state == self._shown:
+            return
+        self._shown = state
+        if waits and not unsure:
+            self.title.setText(f"{self.name} is active")
+            self.subtitle.setText("Close the file in its app. MonoLog then saves it here by itself.")
+        elif waits:
+            self.title.setText(f"{self.name} is active")
+            self.subtitle.setText("MonoLog can't tell whether its app still has the file open. When you have saved "
+                                  "and closed it there, press Save to vault.")
+        else:
+            self.title.setText(f"Editing {self.name}")
+            self.subtitle.setText("The file is open in its default app. Save your changes there and close it, "
+                                  "then come back here.")
+        for widget in (self.note, self.discard_button, self.save_button):
+            widget.setVisible(not waits or unsure)
+        self.fit_to_content()
+
+    def come_back(self, message: str = ""):
+        """Shown again: the file is still open, and message says why."""
+        if message:
+            self.failed = True
+        self.show_state()
+        self.show()
+        if message:
+            self.show_error(message)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:   # must choose explicitly
@@ -738,8 +808,8 @@ class ClonePeersDialog(SheetDialog):
         self.rows.setSpacing(0)
         self.body.addWidget(self.box)
         self.body.addSpacing(14)
-        self.note = self.add_text("Pairing uses the PRE_VAULT handshake. Turn on the beacon (pairing mode) "
-                                  "on the other device first.", "dialogSubtitle", gap_after=0)
+        self.note = self.add_text("On the other device, open the vault and turn on Pairing Mode in the Mesh tab. "
+                                  "You will confirm the clone with a PIN.", "dialogSubtitle", gap_after=0)
         self.rescan = self.add_button("Scan again", left=True)
         self.rescan.clicked.connect(self.rescanRequested)
         self.cancel = self.add_button("Cancel")

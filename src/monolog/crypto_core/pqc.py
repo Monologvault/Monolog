@@ -33,19 +33,25 @@ class MLDSA:
         elif key_type == "pvt":
             return bytes(self.signature.export_secret_key())
     
-    def sign(self, message: bytes):
+    def sign(self, message: bytes, context: bytes = b""):
+        """context: ML-DSA's own label for what the signature is for (up to 255 bytes).
+        It verifies only with the same label; b"" is plain ML-DSA."""
         if not self.has_key:
             raise ValueError("No secret key loaded. Generate or pass a key first.")
 
         m_message = bytes(message)
+        if context:
+            return self.signature.sign_with_ctx_str(m_message, bytes(context))
         return self.signature.sign(m_message)
     
-    def verify(self, message: bytes, signature: bytes, public_key: bytes):
+    def verify(self, message: bytes, signature: bytes, public_key: bytes, context: bytes = b""):
         with Signature('ML-DSA-65') as local_sign:
             m_message = bytes(message)
             m_signature = bytes(signature)
             m_public_key = bytes(public_key)
             try:
+                if context:
+                    return local_sign.verify_with_ctx_str(m_message, m_signature, bytes(context), m_public_key)
                 return(local_sign.verify(m_message, m_signature, m_public_key))
             except Exception:
                 return False

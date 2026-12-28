@@ -74,6 +74,8 @@ def test_pairing_can_be_turned_on_again_after_it_was_stopped(discovery):
 # ---------------------------------------------------------------- L6 skewer
 class SlowVault:
     """Stands in for the VaultManager: each delete takes a while."""
+    is_running = False                      # no file is open for editing
+
     def __init__(self, delay=0.05):
         self.done, self.delay = [], delay
 
@@ -147,6 +149,8 @@ class FakeLedger:
 
 
 class FakeManager:
+    is_running = False                      # no file is open for editing
+
     def __init__(self):
         self.io_lock = threading.RLock()
         self.ledger = FakeLedger()
@@ -200,6 +204,7 @@ class FakeWorker:
         self.sync_lock = threading.Lock()
         self.discovery = FakeDiscovery()
         self.peers = FakePeers()
+        self.unfinished = set()
         self.vault_id = b"v" * 16
         self.my_pub_key = b"my public key"
         self.vault_manager = FakeManager()
@@ -416,6 +421,17 @@ def test_a_failed_sync_backs_off_and_a_success_resets_it(worker, make_daemon):
     assert wait_until(lambda: FIRST not in daemon._backoff)
     time.sleep(0.3)
     assert len(worker.dials) == 3          # synced: nothing more to do
+
+
+def test_changes_that_could_not_be_applied_here_are_asked_for_again(worker, make_daemon):
+    """The other device dialled, and thinks the sync went well. Nothing in our ledger changed."""
+    daemon = make_daemon(heartbeat_seconds=0.3)
+    daemon.start()
+    synced_once_with(worker, daemon, FIRST)
+    time.sleep(0.7)
+    assert worker.dials == []
+    worker.unfinished.add(FIRST)
+    assert wait_until(lambda: worker.dials == [FIRST])
 
 
 def test_a_device_that_leaves_is_forgotten_without_spinning(worker, make_daemon):

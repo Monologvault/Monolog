@@ -1,6 +1,6 @@
 # MonoLog Vault (Alpha) — Terms and Conditions
 
-For MonoLog Vault 0.1.6 (Alpha) · 25 December 2026
+For MonoLog Vault 0.1.7 (Alpha) · 28 December 2026
 
 These terms apply to the MonoLog Vault alpha release builds (the "alpha release"). They
 cover the installer, the app and the command-line tool. Read them before you install. **By
@@ -67,7 +67,7 @@ out the risks you accept by using it.
 - To find and sync your devices, it uses your **local network**:
   - It announces this computer's name, a device identifier, a port number and its MonoLog version to
     other devices on the same network.
-  - During pairing, the two devices exchange their names and models.
+  - During pairing, the two devices exchange their names, models and MonoLog versions.
 - Use pairing and sync only on networks you trust.
 
 ## 5. Your responsibilities

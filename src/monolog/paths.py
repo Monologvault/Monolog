@@ -35,6 +35,11 @@ def enter_data_root() -> str:
     return root
 
 
+def log_path() -> str:
+    """The packaged app has no console: what it would print goes here (gui/main.py)."""
+    return os.path.join(data_root(), "monolog.log")
+
+
 def vaults_dir() -> str:
     return os.path.join(data_root(), "Vaults")
 

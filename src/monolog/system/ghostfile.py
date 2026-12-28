@@ -4,7 +4,17 @@ import os
 from pathlib import Path
 import sys
 import subprocess
+import time
 from monolog.secure_erase import shred_file
+
+
+class CopyInUseError(PermissionError):
+    """Another program still has the decrypted copy open, so it cannot be deleted yet."""
+
+    def __init__(self, message="The decrypted copy is still open in another program. "
+                               "Close it there, then try again."):
+        super().__init__(message)
+
 
 class GhostFileIO:
     def __init__(self):
@@ -29,10 +39,34 @@ class GhostFileIO:
         return shred_file(path)
 
     def wipe_session(self):
+        """Shreds every decrypted copy of this session, then removes its folder.
+
+        Raises CopyInUseError while another program has a copy open. The copy
+        is untouched then, so it can still be saved.
+        """
         for path in self.tempdir.rglob('*'):
             if path.is_file():
-                self.secure_shred(path)
+                self.secure_shred(self._take_away(path))
         self._tempdir_obj.cleanup()
+
+    @staticmethod
+    def _take_away(path):
+        """Renames a copy, which Windows refuses while a program holds it open.
+
+        shred_file() writes the zeros before it deletes, so without this check
+        a copy that cannot be deleted would end up empty instead of untouched.
+        """
+        hidden = path.with_name(secrets.token_hex(16))
+        for attempt in range(5):             # a virus scanner lets go of it after a moment
+            try:
+                with open(path, "r+b"):
+                    pass
+                os.replace(path, hidden)
+                return hidden
+            except PermissionError:
+                if attempt == 4:
+                    raise CopyInUseError() from None
+                time.sleep(0.1)
     
     def launch_file(self, path):
         if sys.platform == "win32": #for windows

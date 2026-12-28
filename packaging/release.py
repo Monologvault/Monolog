@@ -1,4 +1,4 @@
-"""The release key, and the signed update information the app looks at.
+"""The release key, the signed update information the app looks at, and the signed checksums.
 
     python packaging/release.py newkey <key file>     once: make the release key
     python packaging/release.py check <key file>      does this file open, and is it this app's key?
@@ -18,6 +18,10 @@ the version in src/monolog/__init__.py. It describes the files that are in the
 website's downloads folder, because those are what people will get, and checks
 the result with the app's own code before writing it. Publish both files
 together with the downloads: until they are online, no app hears of the release.
+
+`sign` also signs the version's SHA256SUMS.txt (SHA256SUMS.txt.sig, next to it)
+for people who download by hand, and puts the public key on the website as
+monolog-release-key.pem. Anyone can check these with OpenSSL: docs/VERIFYING.md.
 """
 import argparse
 import base64
@@ -36,6 +40,13 @@ from monolog import PROTOCOL_VERSION, RELEASE_CHANNEL, VERSION_LABEL, WEBSITE, _
 SITE = os.environ.get("MONOLOG_SITE") or os.path.join(os.path.dirname(ROOT), "monologvault-site")
 KEY_MODULE = os.path.join(ROOT, "src", "monolog", "release_key.py")
 KEY_FORMAT = "MonoLog release key v1"
+# The public key as a standard PEM file, for people who check downloads by hand.
+PEM_NAME = "monolog-release-key.pem"
+KEY_PEM = os.path.join(ROOT, "docs", PEM_NAME)
+SUMS = "SHA256SUMS.txt"
+# ML-DSA's context string: a checksum signature is never valid as update information
+# or anything else. OpenSSL calls it context-string, so it is part of docs/VERIFYING.md.
+SUMS_CONTEXT = b"MonoLog checksums v1"
 MIN_PASSPHRASE = 12
 # Argon2id: 256 MiB, 4 passes. Slow on purpose; it runs once per release.
 KDF = {"iterations": 4, "lanes": 4, "memory_kib": 256 * 1024}
@@ -89,6 +100,26 @@ def write_key_module(public: bytes, path: str = KEY_MODULE):
         f.write(text)
 
 
+def public_pem(public: bytes) -> str:
+    """The raw ML-DSA-65 public key as a PEM file (SubjectPublicKeyInfo, RFC 9881)."""
+    def der(tag: int, content: bytes) -> bytes:
+        size = len(content)
+        length = bytes([size]) if size < 128 else b"\x82" + size.to_bytes(2, "big")
+        return bytes([tag]) + length + content
+
+    if len(public) != 1952:
+        raise ValueError("not an ML-DSA-65 public key")
+    algorithm = der(0x30, der(0x06, bytes.fromhex("608648016503040312")))      # id-ml-dsa-65
+    text = b64(der(0x30, algorithm + der(0x03, b"\0" + public)))
+    lines = "\n".join(text[i:i + 64] for i in range(0, len(text), 64))
+    return f"-----BEGIN PUBLIC KEY-----\n{lines}\n-----END PUBLIC KEY-----\n"
+
+
+def write_pem(public: bytes, path: str = None):
+    with open(path or KEY_PEM, "w", encoding="ascii", newline="\n") as f:
+        f.write(public_pem(public))
+
+
 def load_key(path: str) -> tuple:
     if not os.path.isfile(path):
         raise SystemExit(f"[release] no key file at {path}")
@@ -131,8 +162,9 @@ def newkey(path: str):
         f.flush()
         os.fsync(f.fileno())
     write_key_module(public)
+    write_pem(public)
     print(f"[release] private key: {path} (keep a copy somewhere else)\n"
-          f"[release] public key:  {KEY_MODULE} (commit this one)")
+          f"[release] public key:  {KEY_MODULE} and {KEY_PEM} (commit these)")
 
 
 def check(path: str):
@@ -151,6 +183,32 @@ def _require_this_apps_key(private: bytes, public: bytes):
         raise SystemExit("[release] the private and the public key do not belong together")
 
 
+def _sha256(path: str) -> str:
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def read_checksums(folder: str) -> bytes:
+    """SHA256SUMS.txt, after checking that it is right for every download in the folder."""
+    path = os.path.join(folder, SUMS)
+    if not os.path.isfile(path):
+        raise SystemExit(f"[release] {path} is not there. Run packaging/build.py first.")
+    with open(path, "rb") as f:
+        content = f.read()
+    listed = dict(reversed(line.split("  ", 1)) for line in content.decode("utf-8").splitlines() if line.strip())
+    present = {name for name in os.listdir(folder) if name not in (SUMS, SUMS + ".sig")}
+    if set(listed) != present:
+        raise SystemExit(f"[release] {SUMS} and the files next to it differ: "
+                         f"{', '.join(sorted(set(listed) ^ present))}")
+    for name, digest in listed.items():
+        if _sha256(os.path.join(folder, name)) != digest:
+            raise SystemExit(f"[release] {name} does not match {SUMS} next to it")
+    return content
+
+
 def build_manifest(folder: str, summary: str) -> bytes:
     """latest.json for the files in the website's downloads folder of this version."""
     suffix = f"-{RELEASE_CHANNEL.lower()}" if RELEASE_CHANNEL else ""
@@ -158,13 +216,6 @@ def build_manifest(folder: str, summary: str) -> bytes:
     path = os.path.join(folder, installer)
     if not os.path.isfile(path):
         raise SystemExit(f"[release] {path} is not there. Run packaging/build.py first.")
-    sha = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            sha.update(block)
-    with open(os.path.join(folder, "SHA256SUMS.txt"), encoding="utf-8") as f:
-        if f"{sha.hexdigest()}  {installer}" not in f.read().splitlines():
-            raise SystemExit("[release] the installer does not match SHA256SUMS.txt next to it")
     data = {
         "product": "MonoLog",
         "version": __version__,
@@ -176,7 +227,7 @@ def build_manifest(folder: str, summary: str) -> bytes:
             "name": installer,
             "url": f"{WEBSITE}/downloads/{__version__}/{installer}",
             "size": os.path.getsize(path),
-            "sha256": sha.hexdigest(),
+            "sha256": _sha256(path),
         }},
     }
     return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
@@ -185,7 +236,9 @@ def build_manifest(folder: str, summary: str) -> bytes:
 def sign(path: str, summary: str, site: str = None):
     from monolog.crypto_core.pqc import MLDSA
     site = site or SITE
-    manifest = build_manifest(os.path.join(site, "downloads", __version__), summary)
+    folder = os.path.join(site, "downloads", __version__)
+    manifest = build_manifest(folder, summary)
+    checksums = read_checksums(folder)              # every download, the installer included
     print(manifest.decode())
     private, public = load_key(path)
     _require_this_apps_key(private, public)
@@ -193,11 +246,19 @@ def sign(path: str, summary: str, site: str = None):
     found = updates.read_manifest(manifest, signature, updates.public_key())     # exactly what the app will do
     if found.version != __version__ or not (found.file_url or updates.SYSTEM != "windows"):
         raise SystemExit("[release] the app would not read this back correctly; nothing was written")
-    for name, content in (("latest.json", manifest), ("latest.json.sig", signature)):
-        with open(os.path.join(site, name), "wb") as f:
+    sums_signature = MLDSA(private).sign(checksums, SUMS_CONTEXT)               # raw bytes, as OpenSSL reads them
+    if not MLDSA().verify(checksums, sums_signature, public, SUMS_CONTEXT):
+        raise SystemExit("[release] the checksum signature does not verify; nothing was written")
+    for path, content in ((os.path.join(site, "latest.json"), manifest),
+                          (os.path.join(site, "latest.json.sig"), signature),
+                          (os.path.join(folder, SUMS + ".sig"), sums_signature)):
+        with open(path, "wb") as f:
             f.write(content)
-    print(f"[release] {VERSION_LABEL} signed: latest.json and latest.json.sig are in {site}\n"
-          "[release] commit and push them together with the downloads")
+    write_pem(public, os.path.join(site, PEM_NAME))
+    print(f"[release] {VERSION_LABEL} signed: latest.json, latest.json.sig and {PEM_NAME} are in {site},\n"
+          f"[release] and {SUMS}.sig is in {folder}\n"
+          "[release] commit and push them together with the downloads, and attach every file of that folder "
+          "to the GitHub release")
 
 
 def main():

@@ -33,13 +33,27 @@ Behaviour worth knowing:
 
 - **Passwords.** New and cloned vaults need a master password of at least 5 characters and a PIN
   of at least 4 digits. Existing vaults open with whatever they were created with.
-- **Auto-lock.** The vault locks after 10 minutes without input. Locking saves open Ghost Mode
-  edits and lets queued writes finish first.
+- **Auto-lock.** The vault locks after 10 minutes without input. The countdown waits while a file is
+  open in Ghost Mode, because what is typed in another program is not input in MonoLog: a vault with
+  an open file stays unlocked until that file is saved or closed. Locking saves open Ghost Mode edits
+  and lets queued writes finish first.
 - **Ghost Mode.** Opening a file decrypts it to a temporary folder, launches your default app,
   re-ingests your edits as a new version, then overwrites and deletes the temporary copy. While a
-  file is open, its plaintext is on disk in that folder.
+  file is open, its plaintext is on disk in that folder. If saving fails, the copy and the old
+  version both stay. While a file is open (`VaultManager.is_running`), the skewer refuses every
+  other change the user starts, but syncing goes on. If a sync renamed, changed or deleted the file
+  meanwhile, the edit is saved under the new name, as a "(Conflicted Copy)", or brings the file back.
+- **Automatic save (Windows).** With *Save automatically when I close the file*, MonoLog saves the file
+  and shreds its copy once the other program has closed it. `monolog/system/openwatch.py` decides that
+  from two signs: the windows with the copy's random name in their title, and whether a program holds
+  the file. When the signs do not settle it (for example an editor with several tabs), it asks instead.
 - **Single writer.** Every change to a vault goes through the backend's `TaSkewer` queue, exactly
   as in the CLI. The GUI never writes vault data itself.
+- **A peer's change is one commit.** Each `NET_*` task writes the vault map and the sync ledger
+  together, or neither. If it fails, the ledger still says that the change is missing, the session
+  does not count as finished on this device, and the next one asks for it again. If the file changed
+  here after the ledgers were compared, the later change wins; if both devices changed its contents,
+  both are kept.
 - **Crash recovery.** If a vault does not open but the password is right, `VaultManager.open_vault()`
   checks the crash-recovery backups next to it (`.ahs`, `.als`, `.ams`). It first dry-runs them in
   memory, and only if the vault then decrypts does it apply them with `VaultIO.rescue_vault()`. The used
@@ -61,7 +75,7 @@ Behaviour worth knowing:
 3. On the device that has the vault: turn on **Pairing Mode**.
 4. On the new device: **Clone from Peer** (GUI) or option 3 (CLI). Pick the device, and type the
    PIN shown on the new device into the device in Pairing Mode. Then set the new copy's passwords.
-5. From then on, **Connect to Peer → Sync**, or leave Auto-Sync running (every 15 s).
+5. From then on, **Connect to Peer → Sync**, or leave Auto-Sync running (about a second after each change).
 
 ### Two nodes on one machine (testing)
 
@@ -118,12 +132,16 @@ match the size and SHA-256 in the signed file, once after downloading and again 
 the device. A build without a public key never connects. The check cannot notice a server that keeps
 serving old update information; it never offers a version that is not newer than the running one.
 
+`packaging/release.py sign` signs `SHA256SUMS.txt` as well, for downloads made by hand. That signature uses
+ML-DSA's context string instead of a prefix, so that plain OpenSSL can check it; see
+[VERIFYING.md](VERIFYING.md). `monolog-release-key.pem` is the key of `release_key.py` in the format OpenSSL reads.
+
 `gui/updating.py` asks and shows; the portable zip, source checkouts, Linux and macOS get a link to the
 download page instead of an installer.
 
 ```bash
 python packaging/release.py newkey <key file>                  # once; the private key stays out of the repository
-python packaging/release.py sign <key file> --summary "..."    # each release, after build.py
+python packaging/release.py sign <key file> --summary "..."    # each release, after build.py; also the checksums
 ```
 
 ---
@@ -144,8 +162,8 @@ python packaging/release.py sign <key file> --summary "..."    # each release, a
 - **Two-secret key derivation.** A Master Password and a numeric PIN are chained through two
   Argon2id passes (the PIN derives the salt for the password's KDF), so the key needs both.
 - **Versioned, append-only storage.** Files are addressed by `(UUIDv7, version timestamp)`. Edits
-  and deletes never overwrite data; deleted files and old versions stay restorable until you
-  defragment.
+  and deletes never overwrite data, and deleted files can be restored until you defragment. A file
+  that is in the vault cannot be restored over.
 - **Post-quantum peer sync.** Devices find each other over mDNS. A new device pairs by confirming
   a 6-digit PIN; trusted devices then authenticate each sync with ML-DSA signatures over fresh
   nonces, agree a session key with ML-KEM, and exchange only what the other side is missing.
@@ -280,7 +298,7 @@ packaging/                   PyInstaller spec, launcher, build script, release k
 legacy/                      Earlier CLIs (app.py, app2.py, app3.py), kept for reference
 benchmarks/                  bench_app.py (ingest + encrypted sync), bench_raw.py (raw TCP baseline)
   results/  evaluations/     Benchmark results, current and older
-docs/                        This file, guidebooks, network specification, security review, release notes
+docs/                        This file, how to check a download (and the public key), guidebooks, network specification, security review, release notes
 branding/                    Full-size logo (.png, .xcf); the build makes the icons from it
 pyproject.toml               Package metadata and the `monolog` / `monolog-cli` commands
 requirements.txt             Pinned runtime dependencies

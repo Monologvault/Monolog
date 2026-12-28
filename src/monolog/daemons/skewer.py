@@ -11,6 +11,26 @@ def errors_of(tasks) -> list:
     return [e for e in [task.exception() for task in tasks] if e is not None]
 
 
+# Everything the user can start. While a file of the vault is open for editing
+# (VaultManager.is_running) these are refused, except LOCAL_EDIT, which saves that
+# file. What a sync queues (NET_*) is never refused.
+_REFUSED_WHILE_OPEN = frozenset({
+    LocalOpcodes.LOCAL_INGEST, LocalOpcodes.LOCAL_BATCH, LocalOpcodes.LOCAL_DELETE,
+    LocalOpcodes.LOCAL_RENAME, LocalOpcodes.LOCAL_COPY, LocalOpcodes.LOCAL_RESTORE,
+    LocalOpcodes.LOCAL_SYNC_POLICY, LocalOpcodes.VACUUM, LocalOpcodes.CHANGE_PASS,
+    LocalOpcodes.ROTATE_DEK,
+})
+
+
+class FileOpenError(RuntimeError):
+    """Refused, because a file of the vault is open for editing."""
+
+    def __init__(self, paths):
+        names = ", ".join(path.rsplit("/", 1)[-1] for path in paths) or "A file"
+        super().__init__(f"{names} {'are' if len(paths) > 1 else 'is'} open for editing. "
+                         "Save or close it first.")
+
+
 class TaSkewer:
     def __init__(self, orchestrator):
         self.orchestrator = orchestrator
@@ -35,12 +55,19 @@ class TaSkewer:
         and returns the error, or None. The outcome is optional: a caller may
         ignore it, and errors are printed either way. Never wait for an outcome
         on the skewer's own thread.
+
+        While a file is open for editing, the operations in _REFUSED_WHILE_OPEN
+        are not queued: their outcome is a FileOpenError. A task that was
+        queued before the file was opened still runs.
         """
         task = Future()
         task.set_running_or_notify_cancel()          # a queued task cannot be cancelled
         with self._gate:
             if not self.running:
                 raise RuntimeError("TaSkewer thread has been stopped. Cannot accept new tasks.")
+            if opcode in _REFUSED_WHILE_OPEN and self.orchestrator.is_running:
+                task.set_exception(FileOpenError(self.orchestrator.open_files()))
+                return task
             self.task_queue.put({"opcode": opcode, "kwargs": kwargs, "outcome": task})
         return task
 
@@ -137,7 +164,8 @@ class TaSkewer:
                 original_size=args.get("original_size", 0),
                 uuid=args["uuid"],
                 active_v_ts=args["active_v_ts"],
-                ghost_io=args["ghost_io"]
+                ghost_io=args["ghost_io"],
+                virtual_path=args.get("virtual_path", "/edited_file")
             )
 
         elif opcode == LocalOpcodes.LOCAL_BATCH:
@@ -184,7 +212,6 @@ class TaSkewer:
         elif opcode == LocalOpcodes.LOCAL_RESTORE:
             return self.orchestrator.restore_version(
                 uuid=args["uuid"],
-                active_v_ts=args.get("active_v_ts", 0),
                 archived_v_ts=args["archived_v_ts"]
             )
 
@@ -203,18 +230,20 @@ class TaSkewer:
         # CATEGORY Q2: NETWORK INBOUND / OUTBOUND DATA
         # =====================================================================
         elif opcode == LocalOpcodes.NET_DEL:
-            return self.orchestrator.delete_file(
+            return self.orchestrator.apply_peer_delete(
                 uuid=args["uuid"],
-                v_ts=args.get("local_v_ts", 0),
-                override_v_ts=args["remote_v_ts"]
+                seen_v_ts=args["local_v_ts"],
+                remote_v_ts=args["remote_v_ts"],
+                data_ts=args["data_ts"],
+                keep_copy=args["keep_copy"]
             )
 
         elif opcode == LocalOpcodes.NET_META:
-            return self.orchestrator.rename_file(
+            return self.orchestrator.apply_peer_rename(
                 uuid=args["uuid"],
-                v_ts=args.get("local_v_ts", 0),
-                new_virtual_path=args["new_virtual_path"],
-                override_v_ts=args["remote_v_ts"]
+                seen_v_ts=args["local_v_ts"],
+                remote_v_ts=args["remote_v_ts"],
+                new_virtual_path=args["new_virtual_path"]
             )
 
         elif opcode == LocalOpcodes.NET_BATCH:

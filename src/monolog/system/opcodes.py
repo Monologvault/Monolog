@@ -100,7 +100,7 @@ class LocalOpcodes:
     LOCAL_MARK_SYNC = b"Q1003" #Safely mark a ledger record as synced
     LOCAL_EDIT = b"Q1004"
     LOCAL_FORK = b"Q1005" # Duplicate local file to (Conflicted Copy)
-    LOCAL_RESTORE = b"Q1006" # Restore an archived/deleted file version
+    LOCAL_RESTORE = b"Q1006" # Restore a deleted file (never over a live one)
     LOCAL_BATCH = b"Q1007" # Ingest an entire local folder as one commit
     LOCAL_SYNC_POLICY = b"Q1008" # Mark a file local only (-1) or put it back into sync (3)
     LOCAL_COPY = b"Q1009" # Duplicate a file to another path in this vault (Copy and Paste)

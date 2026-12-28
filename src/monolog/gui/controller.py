@@ -42,12 +42,12 @@ from monolog import VERSION_LABEL, cli, paths
 from monolog.crypto_core import MfaKdf, hashing
 from monolog.daemons import TaSkewer, errors_of
 from monolog.daemons.syncledger import ledger_path_for, path_key as defrag_key
-from monolog.network.discovery import sync_problem
+from monolog.network.discovery import older_version, sync_problem
 from monolog.network.network_worker import NetworkWorker
 from monolog.orchestrator import VaultManager
 from monolog.orchestrator.vaultfiles import (delete_vault_files, rename_vault_files, same_path,
                                              valid_vault_name)
-from monolog.system import LocalOpcodes
+from monolog.system import CopyInUseError, LocalOpcodes, openwatch
 from monolog.vaultmap import VaultDatabase
 
 from monolog.gui import dialogs, editing, ribbon_layout
@@ -77,6 +77,12 @@ SYNC_VIEW = {
     -1: ("Local only", "dot_local.svg"),
 }
 
+# Where the technical reason of a failure is written.
+DETAILS = (f"Details are in the log file:\n{paths.log_path()}" if paths.FROZEN
+           else "Details are in the terminal MonoLog was started from.")
+NOT_STARTED = ("{name} did not accept the connection. It may still be busy with the last attempt, have Pairing Mode "
+               "turned off, or be out of reach. Wait a minute, then try again.\n\n" + DETAILS)
+
 CONNECT_RESULTS = {
     "SYNC_OK": "Sync finished",
     "PAIRED_OK": "Paired",
@@ -86,9 +92,9 @@ CONNECT_RESULTS = {
     "BUSY": "Another sync is already running",
     "WIPED_PEER": "That device was marked compromised: its vault was wiped",
     "SELF_WIPED": "This vault was marked compromised by the other device and has been wiped",
-    "PAIR_FAILED": "Pairing did not complete: wrong PIN, cancelled, or the two vaults differ. "
-                   "The console has the details.",
-    "SYNC_FAILED": "The sync session started but did not finish. The console has the details.",
+    "PAIR_FAILED": "Pairing did not complete. The PIN was wrong or cancelled, the other device stopped answering, "
+                   "or it has a different vault open.\n\n" + DETAILS,
+    "SYNC_FAILED": "The sync session started but did not finish.\n\n" + DETAILS,
 }
 
 
@@ -254,6 +260,9 @@ def load_settings() -> dict:
     settings["ribbon"] = ribbon_layout.normalise(data.get("ribbon"))
     if not isinstance(settings.get("defrag"), dict):
         settings["defrag"] = {}
+    if not isinstance(settings.get("older_peers"), dict):      # {identity hash: version} not to warn about again
+        settings["older_peers"] = {}
+    settings["save_on_close"] = data.get("save_on_close") is True      # open files: see _watch_open_files
     return settings
 
 
@@ -541,7 +550,7 @@ def run_rename_folder(manager, plan, report=None):
 
 def list_deleted(manager, report=None):
     """Files with no live version: the latest deleted version of each, as
-    the CLI's "Restore a Deleted / Archived Version" lists them. Read-only."""
+    the CLI's "Restore a Deleted File" lists them. Read-only."""
     with manager.io_lock:
         active = {u for u, _ in manager.vaultdb.get_active_files()}
         latest = {}
@@ -562,7 +571,7 @@ def list_deleted(manager, report=None):
 
 def run_restore(manager, items, report=None):
     """One LOCAL_RESTORE per file, as the CLI does. Returns (restored, errors)."""
-    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=item["uuid"], active_v_ts=0,
+    errors = errors_of([manager.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=item["uuid"],
                                             archived_v_ts=item["v_ts"]) for item in items])
     return len(items) - len(errors), errors
 
@@ -625,32 +634,41 @@ def open_ghost(manager, uuid, v_ts, report=None):
     with manager.io_lock:
         meta = manager.vaultdb.get_meta(uuid, v_ts)
     edit = manager.checkout_file(uuid, v_ts)
-    session = {"name": os.path.basename(meta["virtual_path"]), "edit": edit}
+    session = {"name": os.path.basename(meta["virtual_path"]), "edit": edit,
+               "watch": openwatch.OpenWatch(edit["ghost_filepath"])}
     try:
         edit["ghost_io"].launch_file(edit["ghost_filepath"])
     except Exception:                       # no program opens this type: leave no decrypted copy
-        discard_ghost(session)
+        discard_ghost(manager, session)
         raise
     return session
 
 
 def save_ghost(manager, session, report=None):
-    """The LOCAL_EDIT push the CLI makes after 'press Enter'. reingest_edit
-    re-ingests only if the file changed, and shreds the ghost either way.
-    Returns True if a new version was saved."""
-    task = manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **session["edit"])
-    error = task.exception()
-    try:
-        session["edit"]["ghost_io"].wipe_session()
-    except Exception:
-        traceback.print_exc()
-    if error:
-        raise error
-    return task.result()
+    """The LOCAL_EDIT push the CLI makes after 'press Enter'. Returns the vault
+    path the edits were saved under, or None if there was nothing to save. If it
+    raises, the decrypted copy is still there and the file is still open."""
+    return manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **session["edit"]).result()
 
 
-def discard_ghost(session, report=None):
-    session["edit"]["ghost_io"].wipe_session()          # shreds every file in it first
+def save_open_files(manager, sessions, report=None):
+    """Before locking: saves every open file. Returns [(session, error)] for the
+    ones whose edits are not in the vault. A copy that another program still
+    has open is not one of them: its edits are saved."""
+    unsaved = []
+    for session in sessions:
+        try:
+            save_ghost(manager, session)
+        except CopyInUseError:
+            pass
+        except Exception as exc:
+            traceback.print_exc()
+            unsaved.append((session, exc))
+    return unsaved
+
+
+def discard_ghost(manager, session, report=None):
+    manager.close_checkout(session["edit"])             # shreds the copy, saves nothing
 
 
 def read_ledger(manager, report=None):
@@ -699,9 +717,25 @@ def scan_peers(worker, modes=("SYNC", "PAIR"), report=None):
                 "name": name, "short_hash": hash_str[:8], "hash": peer_hash,
                 "ip": data["ip"], "port": data["port"], "mode": beacon,
                 "trusted": bool(trusted), "paused": bool(trusted and trusted.get("is_paused") == 1),
-                "compromised": bool(compromised), "problem": sync_problem(data),
+                "compromised": bool(compromised), "problem": sync_problem(data), "older": older_version(data),
             }
     return list(found.values())
+
+
+def with_older(text: str, peer: dict) -> str:
+    return f"{text}, older MonoLog ({peer['older']})" if peer.get("older") else text
+
+
+def older_peers(worker, dismissed: dict) -> dict:
+    """{identity hash (hex): (name, version)} of the online trusted devices with an older
+    MonoLog, without those dismissed ({hash: version}) at the version they still run."""
+    found = {}
+    for p in worker.peers.get_vault_peers(worker.vault_id):
+        version = worker.discovery.older_version_of(p["ml_dsa_hash"])
+        key = p["ml_dsa_hash"].hex()
+        if version and dismissed.get(key) != version:
+            found[key] = (p.get("nickname") or p.get("device_name") or "Unknown", version)
+    return found
 
 
 def connect_peer(worker, peer, report=None):
@@ -1137,7 +1171,8 @@ class VaultController(QObject):
         self._last_activity = time.monotonic()
         self._notice = ("", 0.0)               # (text, monotonic expiry) shown in the status bar
         self._pin_dialog = None
-        self._ghosts = {}                # id(session) -> (session, EditSessionDialog)
+        self._ghosts = {}                # id(session) -> (session, EditSessionDialog), until it is closed
+        self._saving_open = False        # lock() is saving the open files first
         self._clone = None
         self._peers = []
         self._peer_busy = {}
@@ -1146,6 +1181,7 @@ class VaultController(QObject):
         self._card_held = {}             # card -> (last state, monotonic time it was last live)
         self._library = load_library()
         self._settings = load_settings()
+        self._older_told = {}               # {identity hash: version} already warned about in this run
         legacy_zoom = self._library.pop("zoom", None)
         if self._settings["zoom"] is None:
             self._settings["zoom"] = legacy_zoom or 1.0
@@ -1391,14 +1427,14 @@ class VaultController(QObject):
             return
         name = os.path.basename(path)
         if not self.confirm("Delete vault",
-                            f"Delete {name} and its sync ledger from this computer? Everything in it is lost "
-                            "unless another device still has a copy. The files are deleted, not securely "
-                            f"wiped.\n\n{path}", "Delete vault", danger=True):
+                            f"The contents of {name} will be deleted from this computer. They are lost unless "
+                            "another device still has a copy. The file is deleted, not securely wiped."
+                            f"\n\n{path}", "Delete vault", danger=True):
             return
 
-        def done(removed):
+        def done(_removed):
             self._forget_vault(path, hide=False)
-            self.inform("Vault deleted", f"Deleted {len(removed)} file(s) belonging to {name}.")
+            self.inform("Vault deleted", f"{name} and its contents were deleted from this computer.")
 
         def failed(msg, tb):
             print(tb, file=sys.stderr)
@@ -1554,7 +1590,7 @@ class VaultController(QObject):
         def done(peers):
             if self._clone is clone:
                 for p in peers:
-                    p["subtitle"] = p["problem"] or "Pairing mode"
+                    p["subtitle"] = p["problem"] or with_older("Pairing mode", p)
                 clone["dialog"].set_peers(peers)
 
         self.run(scan_peers, clone["worker"], ("PAIR",), on_done=done,
@@ -1565,11 +1601,17 @@ class VaultController(QObject):
         if not clone or clone["busy"]:
             return
         clone["busy"] = True
-        clone["dialog"].set_busy(f"Connecting to {peer['name']}… follow the PIN prompts.")
+        clone["dialog"].set_busy(f"Connecting to {peer['name']}… Type the PIN there when it asks. A large vault can "
+                                 "then take a few minutes to arrive.")
 
-        def done(result):
+        def done(result, retried=False):
             status, _elapsed = result
             self._close_pin_dialog()
+            if status == "UNPAIRED_BY_PEER" and not retried and self._clone is clone:
+                # It still trusted this device from an earlier pairing. That first contact only
+                # removed the old entry on its side, so the second one is the real pairing.
+                return self.run(connect_peer, clone["worker"], peer, on_done=lambda r: done(r, retried=True),
+                                on_error=failed)
             clone["busy"] = False
             if self._clone is not clone:
                 return
@@ -1580,9 +1622,7 @@ class VaultController(QObject):
                          on_done=lambda res: self._clone_finished(clone, res),
                          on_error=lambda m, tb: clone["dialog"].fail(friendly_error(m)))
             else:
-                clone["dialog"].fail(CONNECT_RESULTS.get(status) or
-                                     "The clone ended without a vault: wrong PIN, cancelled, or the other "
-                                     "device is not in pairing mode. The console has details.")
+                clone["dialog"].fail(CONNECT_RESULTS.get(status) or NOT_STARTED.format(name=peer["name"]))
 
         def failed(msg, tb):
             self._close_pin_dialog()
@@ -1612,7 +1652,7 @@ class VaultController(QObject):
     def lock(self, reason: str = ""):
         if self.manager is None or self._shutting_down or self._rotating:
             return
-        self._shutdown(reason=reason, close_app=False)
+        self._save_open_files(lambda: self._shutdown(reason=reason, close_app=False))
 
     def shutdown_and_close(self) -> bool:
         """MainWindow.closeEvent. True = nothing open, close now. Otherwise lock
@@ -1622,8 +1662,53 @@ class VaultController(QObject):
             return False
         if self.manager is None and self._clone is None and not self._writes:
             return True
-        self._shutdown(close_app=True)
+        self._save_open_files(lambda: self._shutdown(close_app=True))
         return False
+
+    def _save_open_files(self, proceed):
+        """Saves the files that are open for editing, then calls proceed(), which
+        locks the vault. If one cannot be saved, the user decides: go back to it
+        with the vault still open, or lock and lose its edits."""
+        if self._saving_open:
+            return
+        manager = self.manager
+        if manager is None or not manager.is_running:
+            return proceed()
+        self._saving_open = True
+        busy = dialogs.BusyDialog(self.w, "Saving open files", "Saving the files you have open to the vault…")
+        busy.open()
+
+        def start():
+            if self._writes:                 # a file still being opened or saved
+                return QTimer.singleShot(150, start)
+            for _session, dlg in self._ghosts.values():
+                dlg.hide()
+            self.vault_task(save_open_files, manager, [s for s, _dlg in self._ghosts.values()],
+                            on_done=saved, on_error=lambda msg, tb: saved([(None, msg)]))
+
+        def saved(unsaved):
+            busy.done(1)
+            lock = not unsaved or self._lock_without_saving(unsaved)
+            self._saving_open = False
+            if lock:
+                return proceed()
+            self._after_lock = None          # Switch Vault or a vault rename that was waiting for the lock
+            self._touch()
+            for session, dlg in list(self._ghosts.values()):
+                dlg.come_back(next((str(exc) for s, exc in unsaved if s is session), ""))
+            self.refresh_files()
+
+        start()
+
+    def _lock_without_saving(self, unsaved) -> bool:
+        reasons = "\n".join(f"{session['name'] if session else 'Open files'}: {exc}" for session, exc in unsaved)
+        dlg = dialogs.ChoiceDialog(
+            self.w, "Some edits are not saved",
+            "The vault is still open, because these files could not be saved to it. Go back to try again, or "
+            f"lock it now and lose their edits.\n\n{reasons}",
+            [(None, "Go back", "secondary"), ("lock", "Lock without saving", "danger")], danger=True, default=None)
+        dlg.exec()
+        return dlg.choice == "lock"
 
     def _dismiss_dialogs(self):
         """Close every open sheet: the code after each exec() sees a cancel."""
@@ -1633,7 +1718,10 @@ class VaultController(QObject):
 
     def _shutdown(self, reason="", close_app=False, locked=False):
         """locked: the backend has already locked the vault (Rotate DEK), so
-        only what is left is stopped; lock_vault() is not called again."""
+        only what is left is stopped; lock_vault() is not called again.
+
+        A file that is still open is closed without saving: lock() and
+        shutdown_and_close() have saved them (see _save_open_files)."""
         self._shutting_down = True
         for timer in (self.clock, self.refresher, self.pairing_timer):
             timer.stop()
@@ -1651,20 +1739,15 @@ class VaultController(QObject):
         busy = dialogs.BusyDialog(self.w, title, "Finishing queued vault work, then closing the vault file…")
         busy.open()
 
-        unsaved = []
+        left_over = []
 
         def work(report=None):
-            # Open edit sessions: save if changed (LOCAL_EDIT through the skewer,
-            # which shreds the ghost either way) while the skewer still runs.
             for session in sessions:
                 try:
-                    if manager is not None and not locked:
-                        save_ghost(manager, session)
-                    else:
-                        discard_ghost(session)
-                except Exception as exc:
+                    discard_ghost(manager, session)
+                except Exception:
                     traceback.print_exc()
-                    unsaved.append(f"{session['name']}: {exc}")
+                    left_over.append(session["edit"]["ghost_filepath"])
             if clone is not None:
                 cancel_clone(clone["manager"], clone["worker"])
             if manager is not None:
@@ -1676,9 +1759,10 @@ class VaultController(QObject):
         def finish(*_):
             self._shutting_down = False
             busy.done(1)
-            if unsaved:
-                self.inform("Some edits were not saved", "The vault was locked, but these open files could not "
-                            "be saved.", danger=True, details=error_list(unsaved))
+            if left_over:
+                self.inform("Decrypted copies are left", "The vault is locked, but another program still has these "
+                            "decrypted copies open, so MonoLog could not delete them. Close them there, then "
+                            "delete them yourself.", danger=True, details="\n".join(left_over))
             if close_app:
                 self.w.allow_close()
                 self.w.close()
@@ -1744,9 +1828,14 @@ class VaultController(QObject):
     def _tick(self):
         if self.manager is None:
             return
+        self._watch_open_files()
         progress = self.manager.progress
-        if self._writes or (isinstance(progress, GuiTransferProgress) and progress.active):
-            self._touch()                    # never auto-lock in the middle of work
+        if (self._writes or (isinstance(progress, GuiTransferProgress) and progress.active)
+                or self.manager.is_running):
+            # Never auto-lock in the middle of work, or while a file is open:
+            # locking takes the copy away from the program that edits it, and
+            # what is typed there does not count as input here.
+            self._touch()
         left = AUTOLOCK_SECONDS - (time.monotonic() - self._last_activity)
         if left <= 0:
             self.lock("The vault locked itself after 10 minutes without input.")
@@ -1855,6 +1944,29 @@ class VaultController(QObject):
         elif tab == "Mesh":
             self.refresh_trusted()
         self._update_status()
+        self._warn_older_peers()
+
+    def _warn_older_peers(self):
+        """Once per run and device, unless the user ticked "Don't show this again" for
+        the version it runs. It comes back when that device changes to another old version."""
+        worker = self._worker()
+        if worker is None or self.dialog_open():
+            return
+        dismissed = self._settings["older_peers"]
+        news = {k: v for k, v in older_peers(worker, dismissed).items() if self._older_told.get(k) != v[1]}
+        if not news:
+            return
+        versions = {k: version for k, (_name, version) in news.items()}
+        self._older_told.update(versions)
+        dlg = dialogs.OlderPeersDialog(self.w, [f"{name} ({version})" for name, version in news.values()])
+
+        def closed(_result):
+            if dlg.dont_show.isChecked():
+                dismissed.update(versions)
+                self._save_settings()
+
+        dlg.finished.connect(closed)
+        dlg.open()
 
     # =======================================================================
     # Files: listing, navigation, preview
@@ -2081,14 +2193,14 @@ class VaultController(QObject):
     # Files: ingest (drag and drop, ribbon, context menu)
     # =======================================================================
     def pick_files(self):
-        if self.manager is None:
+        if self.manager is None or self._refused_while_open():
             return
         paths, _ = QFileDialog.getOpenFileNames(self.w, "Ingest files into " + self.folder)
         if paths:
             self.ingest_paths(paths)
 
     def pick_folder(self):
-        if self.manager is None:
+        if self.manager is None or self._refused_while_open():
             return
         path = QFileDialog.getExistingDirectory(self.w, "Ingest a folder into " + self.folder)
         if path:
@@ -2096,7 +2208,7 @@ class VaultController(QObject):
 
     def ingest_paths(self, paths):
         manager = self.manager
-        if manager is None or self._shutting_down or not paths:
+        if manager is None or self._shutting_down or not paths or self._refused_while_open():
             return
         if self.w.current_tab() != "Home":
             self.w.vault.tabs["Home"].setChecked(True)
@@ -2198,34 +2310,84 @@ class VaultController(QObject):
         if len(sel) == 1:
             self.activate(sel[0])
 
+    def _refused_while_open(self) -> bool:
+        """True, with a message, while a file is open for editing. The skewer
+        refuses the operation anyway (VaultManager.is_running); asking first
+        saves the user from answering its questions for nothing."""
+        manager = self.manager
+        if manager is None or not manager.is_running:
+            return False
+        names = ", ".join(os.path.basename(path) for path in manager.open_files())
+        self.inform("Close the open file first", f"Open for editing: {names}\n\nSave it to the vault or close it, "
+                    "then try again. Until then the vault only syncs.")
+        return True
+
     def _open_file(self, payload):
         manager = self.manager
         if manager is None:
             return
+        for session, dlg in self._ghosts.values():
+            if session["edit"]["uuid"] == payload["uuid"]:
+                dlg.raise_()
+                return self.notify(f"{session['name']} is already open")
+        if self._edit_busy or (self._job and self._job["kind"] in ("files", "folder")):
+            # An open file would refuse what is left of it.
+            return self.notify("Files are still being added. Open this one when that is finished")
 
         def opened(session):
             if not self._live(manager):              # locked while decrypting: shred it now
-                return self.run(discard_ghost, session)
-            dlg = dialogs.EditSessionDialog(self.w, session["name"])
-            key = id(session)
+                return self.run(discard_ghost, manager, session)
+            dlg = dialogs.EditSessionDialog(self.w, session["name"], openwatch.SUPPORTED,
+                                            self._settings["save_on_close"])
+            dlg.autoSaveChanged.connect(self._set_save_on_close)
+            key, path = id(session), session["edit"]["virtual_path"]
             self._ghosts[key] = (session, dlg)
 
-            def save():
+            def saved(saved_as):
                 self._ghosts.pop(key, None)
-                self.vault_task(save_ghost, manager, session, on_done=lambda changed: self._live(manager) and (
-                    self.refresh_files(), self.w.vault.status.set_left(
-                        [f"Saved {session['name']} as a new version" if changed else
-                         f"{session['name']} was not changed"])))
+                if not self._live(manager):
+                    return
+                self.refresh_files()
+                if saved_as in (None, path):
+                    return self.w.vault.status.set_left([f"Saved {session['name']} as a new version" if saved_as else
+                                                         f"Closed {session['name']}, no new edits to save"])
+                self.inform("Saved under another name", f"Another device changed {session['name']} while it was "
+                            f"open here. Your edits are saved as {saved_as}")
 
-            def discard():
-                self._ghosts.pop(key, None)
-                self.run(discard_ghost, session)
+            def still_open(message, tb):             # nothing is lost: the copy is still there
+                print(tb, file=sys.stderr)
+                if self._live(manager):
+                    self.refresh_files()
+                    dlg.come_back(message)
 
-            dlg.saveRequested.connect(save)
-            dlg.discardRequested.connect(discard)
+            dlg.saveRequested.connect(lambda: self.vault_task(
+                save_ghost, manager, session, on_done=saved, on_error=still_open))
+            dlg.discardRequested.connect(lambda: self.vault_task(
+                discard_ghost, manager, session, on_done=lambda _r: self._ghosts.pop(key, None), on_error=still_open))
             dlg.show()
 
         self.vault_task(open_ghost, manager, payload["uuid"], payload["v_ts"], on_done=opened)
+
+    def _set_save_on_close(self, on: bool):
+        self._settings["save_on_close"] = on
+        self._save_settings()
+        for _session, dlg in self._ghosts.values():
+            dlg.set_auto_save(on)
+
+    def _watch_open_files(self):
+        """The automatic save, called once a second: looks at each open file every
+        second time, and saves it as Save to vault does once its program has closed it."""
+        if not self._settings["save_on_close"] or not openwatch.SUPPORTED:
+            return
+        for session, dlg in list(self._ghosts.values()):
+            session["pause"] = not session.get("pause", True)
+            if session["pause"] or dlg.failed or dlg.isHidden():       # hidden: it is being saved or closed
+                continue
+            state = session["watch"].look()
+            if state == openwatch.CLOSED:
+                dlg.save()
+            else:
+                dlg.show_state(unsure=state == openwatch.UNSURE)
 
     def _files_under(self, payloads):
         """(uuid, v_ts, vault path, path relative to the current folder) for the
@@ -2278,7 +2440,7 @@ class VaultController(QObject):
     def delete_selected(self):
         manager = self.manager
         sel = self._selection()
-        if manager is None or not sel:
+        if manager is None or not sel or self._refused_while_open():
             return
         empty = [p["path"] for p in sel if p["kind"] == "folder" and p["files"] == 0]
         entries = [(u, t, path) for u, t, path, _rel in self._files_under(sel)]
@@ -2324,6 +2486,8 @@ class VaultController(QObject):
             return
         if len(sel) != 1:
             return self.notify("Select one file or folder to rename")
+        if self._refused_while_open():
+            return
         p = sel[0]
 
         def ask(*args, **kwargs):
@@ -2430,7 +2594,7 @@ class VaultController(QObject):
 
     def paste(self):
         manager = self.manager
-        if manager is None or self._shutting_down:
+        if manager is None or self._shutting_down or self._refused_while_open():
             return
         data = QApplication.clipboard().mimeData()
         clip = self._clip
@@ -2527,7 +2691,7 @@ class VaultController(QObject):
     # -- vault maintenance (File menu / Organize group) ------------------------
     def change_password(self):
         manager = self.manager
-        if manager is None:
+        if manager is None or self._refused_while_open():
             return
         dlg = dialogs.ChangePasswordDialog(self.w, os.path.basename(self.vault_path))
 
@@ -2546,7 +2710,7 @@ class VaultController(QObject):
     def defragment(self):
         """File page > Defrag now (and the CLI's option 7)."""
         manager = self.manager
-        if manager is None:
+        if manager is None or self._refused_while_open():
             return
 
         def ask(deleted):
@@ -2601,8 +2765,8 @@ class VaultController(QObject):
     def _defrag_tick(self):
         """Every minute while a vault is open: keeps the countdown current and
         runs the automatic defragment once it falls due (intervals can be as
-        short as an hour). Waits while anything else is running or a dialog is
-        open; after Later it waits for the next open."""
+        short as an hour). Waits while anything else is running, a file is open for
+        editing or a dialog is open; after Later it waits for the next open."""
         if self.manager is None or self._defrag is None:
             return
         self._sync_defrag_ui()
@@ -2620,13 +2784,13 @@ class VaultController(QObject):
         manager = self.manager
         if manager is None or self._defrag is None or not defrag_due(self._defrag, time.time()):
             return
-        if self._defrag_running:
+        if self._defrag_running or manager.is_running:
             return
         self._defrag_running = True
 
         def check(deleted):
             self._defrag_running = False
-            if not self._live(manager):
+            if not self._live(manager) or manager.is_running:
                 return
             if deleted and not self.confirm(
                     "Automatic defragment",
@@ -2667,7 +2831,7 @@ class VaultController(QObject):
 
     def restore_deleted(self):
         manager = self.manager
-        if manager is None:
+        if manager is None or self._refused_while_open():
             return
 
         def show(items):
@@ -2693,7 +2857,7 @@ class VaultController(QObject):
     def restore_items(self, payloads):
         """Right-click > Restore on soft-deleted rows (View > Show Soft-Deleted)."""
         manager = self.manager
-        if manager is None or not payloads:
+        if manager is None or not payloads or self._refused_while_open():
             return
         items = [{"uuid": p["uuid"], "v_ts": p["v_ts"]} for p in payloads]
 
@@ -2712,7 +2876,7 @@ class VaultController(QObject):
         the skewer, as Cut and Paste does."""
         manager = self.manager
         sel = self._selection()
-        if manager is None or not sel or self._shutting_down:
+        if manager is None or not sel or self._shutting_down or self._refused_while_open():
             return
         dest = dest if dest.endswith("/") else dest + "/"
         folders = [p["path"] for p in sel if p["kind"] == "folder"]
@@ -2810,8 +2974,8 @@ class VaultController(QObject):
         manager = self.manager
         if manager is None or self._shutting_down:
             return
-        if self._ghosts:
-            return self.inform("Rotate key", "Save and close the files you are editing first.")
+        if self._refused_while_open():
+            return
         worker = self._worker()
         trusted = len(worker.peers.get_vault_peers(worker.vault_id)) if worker else 0
         path = self.vault_path
@@ -2848,8 +3012,8 @@ class VaultController(QObject):
     def rename_vault(self):
         if self.manager is None or self._shutting_down:
             return
-        if self._ghosts:
-            return self.inform("Change vault name", "Save and close the files you are editing first.")
+        if self._refused_while_open():
+            return
         old = self.vault_path
         stem = os.path.splitext(os.path.basename(old))[0]
         dlg = dialogs.TextInputDialog(self.w, "Change vault name",
@@ -2914,7 +3078,7 @@ class VaultController(QObject):
     def set_sync_policy(self, local_only: bool):
         manager = self.manager
         files = [p for p in self._files_under(self._selection())]
-        if manager is None or not files:
+        if manager is None or not files or self._refused_while_open():
             return
         states = {f["uuid"]: f["state"] for f in self.snapshot}
         if local_only:
@@ -3023,11 +3187,12 @@ class VaultController(QObject):
                 row.update(subtitle="Compromised: connecting wipes its vault", action="sync",
                            action_label="Connect")
             elif peer["trusted"] and peer["paused"]:
-                row.update(subtitle="Trusted", state="Paused", dot="dot_pending.svg")
+                row.update(subtitle=with_older("Trusted", peer), state="Paused", dot="dot_pending.svg")
             elif peer["trusted"]:
-                row.update(subtitle="Trusted", action="sync", action_label="Sync")
+                row.update(subtitle=with_older("Trusted", peer), action="sync", action_label="Sync")
             else:
-                row.update(subtitle="Not yet trusted (pairing mode)", action="pair", action_label="Pair")
+                row.update(subtitle=with_older("Not yet trusted (pairing mode)", peer), action="pair",
+                           action_label="Pair")
             if peer["hash"] in self._peer_busy:
                 row["busy"] = self._peer_busy[peer["hash"]]
             rows.append(row)
@@ -3047,7 +3212,7 @@ class VaultController(QObject):
             self._peer_busy.pop(peer["hash"], None)
             if status == "SELF_WIPED":
                 self.inform("Vault wiped", CONNECT_RESULTS["SELF_WIPED"], danger=True)
-                return self.lock() if self._live(manager) else None
+                return self._shutdown() if self._live(manager) else None   # nothing to save an edit into
             if not self._live(manager):
                 return
             if status == "UNPAIRED_BY_PEER" and not retried and self.confirm(
@@ -3063,8 +3228,7 @@ class VaultController(QObject):
             if status in ("SYNC_OK", "PAIRED_OK"):
                 self.w.vault.status.set_left([f"{CONNECT_RESULTS[status]} with {peer['name']} in {elapsed:.2f} s"])
             elif status is None:
-                self.inform("Connection failed", f"Could not finish with {peer['name']}. The console has the "
-                            "details (a wrong PIN ends the pairing).", danger=True)
+                self.inform("Connection failed", NOT_STARTED.format(name=peer["name"]), danger=True)
             elif status != "UNPAIRED_BY_PEER":
                 self.inform("Mesh", CONNECT_RESULTS.get(status, str(status)))
 
@@ -3084,13 +3248,15 @@ class VaultController(QObject):
                 paused = p.get("is_paused") == 1
                 last = int(p.get("last_seen") or 0)
                 problem = worker.discovery.problem_with(p["ml_dsa_hash"])
+                notice = worker.discovery.notice_about(p["ml_dsa_hash"])
                 devices.append({
                     "hash": p["ml_dsa_hash"],
                     "name": p.get("nickname") or p.get("device_name") or "Unknown",
                     "type": p.get("device_type") or "Unknown OS",
                     "fingerprint": fingerprint(p["ml_dsa_hash"]),
-                    "state": "Update needed" if problem else "Paused" if paused else "Active",
-                    "dot": "dot_pending.svg" if problem or paused else "dot_synced.svg", "problem": problem,
+                    "state": ("Update needed" if problem else "Paused" if paused else
+                              "Outdated" if notice else "Active"),
+                    "dot": "dot_pending.svg" if problem or paused else "dot_synced.svg", "problem": problem or notice,
                     "last_sync": fmt_time(last) if last else "Never",
                     "paused": paused,
                 })

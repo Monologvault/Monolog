@@ -16,6 +16,8 @@ PASSWORD, PIN = "hunter22", "1234"
 
 class Recorder:
     """A vault whose delete_file fails for v_ts 1."""
+    is_running = False                      # no file is open for editing
+
     def __init__(self):
         self.done = []
 

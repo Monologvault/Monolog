@@ -68,14 +68,13 @@ def load_fonts() -> list:
 
 
 def attach_log_file():
-    """A windowed build has no console (stdout/stderr are None), yet the GUI
-    points to "the console" for details. Send both to ~/MonoLog/monolog.log,
+    """A windowed build has no console (stdout/stderr are None). Send both to
+    ~/MonoLog/monolog.log, which the GUI names when something fails. It is
     overwritten on each launch so old sessions are not kept."""
     if not FROZEN or (sys.stdout is not None and sys.stderr is not None):
         return
     try:
-        log = open(os.path.join(DATA_ROOT, "monolog.log"), "w", encoding="utf-8", errors="replace",
-                   buffering=1)
+        log = open(paths.log_path(), "w", encoding="utf-8", errors="replace", buffering=1)
     except OSError:
         return
     if sys.stdout is None:

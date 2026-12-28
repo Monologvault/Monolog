@@ -122,7 +122,7 @@ def test_a_file_can_be_deleted_again_right_after_restoring_it(vault):
     for _ in range(3):                                     # far quicker than a second
         assert m.skewer.push(LocalOpcodes.LOCAL_DELETE, uuid=uuid, v_ts=v_ts).exception() is None
         deleted = max(row["v_ts"] for row in m.vaultdb.get_complete_meta())
-        assert m.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=uuid, active_v_ts=0,
+        assert m.skewer.push(LocalOpcodes.LOCAL_RESTORE, uuid=uuid,
                              archived_v_ts=deleted).exception() is None
         (uuid, v_ts), = m.vaultdb.get_active_files()
     out = bytearray()

@@ -8,7 +8,10 @@ import importlib.util
 import ipaddress
 import json
 import os
+import shlex
+import shutil
 import ssl
+import subprocess
 import sys
 import threading
 
@@ -247,6 +250,7 @@ def tool(tmp_path, monkeypatch):
     monkeypatch.setitem(module.KDF, "memory_kib", 1024)    # fast
     monkeypatch.setattr(module, "KEY_MODULE", str(tmp_path / "release_key.py"))
     monkeypatch.setattr(module.write_key_module, "__defaults__", (module.KEY_MODULE,))
+    monkeypatch.setattr(module, "KEY_PEM", str(tmp_path / "key.pem"))
     monkeypatch.setattr(module, "SITE", str(tmp_path / "site"))
     with open(os.path.join(ROOT, "src", "monolog", "release_key.py"), encoding="utf-8") as f:
         (tmp_path / "release_key.py").write_text(f.read(), encoding="utf-8")
@@ -281,6 +285,90 @@ def test_new_key_then_sign_then_the_app_reads_it(tool, tmp_path, monkeypatch):
     (folder / name).write_bytes(INSTALLER + b"x")          # not the file that was checksummed
     with pytest.raises(SystemExit, match="SHA256SUMS"):
         tool.sign(str(key_file), "x")
+
+
+@pytest.fixture
+def signed(tool, tmp_path, monkeypatch):
+    """A signed release of two files: the folder with the downloads."""
+    tool.newkey(str(tmp_path / "keys.json"))
+    monkeypatch.setattr(updates.release_key, "PUBLIC_KEY", public_key_in(tmp_path / "release_key.py"))
+    folder = tmp_path / "site" / "downloads" / __version__
+    folder.mkdir(parents=True)
+    files = {f"MonoLog-Setup-{__version__}-alpha.exe": INSTALLER, "MonoLog-windows.zip": b"the portable copy"}
+    for name, content in files.items():
+        (folder / name).write_bytes(content)
+    (folder / "SHA256SUMS.txt").write_bytes(
+        "".join(f"{hashlib.sha256(content).hexdigest()}  {name}\n" for name, content in files.items()).encode())
+    tool.sign(str(tmp_path / "keys.json"), "x")
+    return folder
+
+
+def test_the_checksums_are_signed_for_that_purpose_only(tool, signed, tmp_path):
+    sums, signature = (signed / "SHA256SUMS.txt").read_bytes(), (signed / "SHA256SUMS.txt.sig").read_bytes()
+    public, verify = updates.public_key(), MLDSA().verify
+    assert verify(sums, signature, public, tool.SUMS_CONTEXT)
+    assert not verify(sums + b"\n", signature, public, tool.SUMS_CONTEXT)
+    assert not verify(sums, signature, MLDSA().generate_key("pub"), tool.SUMS_CONTEXT)
+    # Neither signature passes for the other, whichever way round it is tried.
+    assert not verify(sums, signature, public) and not verify(sums, signature, public, b"something else")
+    with pytest.raises(updates.UpdateError, match="not signed"):
+        updates.read_manifest(sums, base64.b64encode(signature), public)
+    manifest = (tmp_path / "site" / "latest.json").read_bytes()
+    update_signature = base64.b64decode((tmp_path / "site" / "latest.json.sig").read_bytes())
+    assert verify(updates.CONTEXT + manifest, update_signature, public)
+    assert not verify(updates.CONTEXT + manifest, update_signature, public, tool.SUMS_CONTEXT)
+
+
+@pytest.mark.parametrize("change", ["zip altered", "file not listed", "file missing"])
+def test_wrong_checksums_are_never_signed(tool, signed, tmp_path, change):
+    (signed / "SHA256SUMS.txt.sig").unlink()
+    if change == "zip altered":
+        (signed / "MonoLog-windows.zip").write_bytes(b"something else")
+    elif change == "file not listed":
+        (signed / "MonoLog-linux.tar.gz").write_bytes(b"x")
+    else:
+        (signed / "MonoLog-windows.zip").unlink()
+    before = (tmp_path / "site" / "latest.json.sig").read_bytes()
+    with pytest.raises(SystemExit, match="SHA256SUMS"):
+        tool.sign(str(tmp_path / "keys.json"), "x")
+    assert not (signed / "SHA256SUMS.txt.sig").exists()
+    assert (tmp_path / "site" / "latest.json.sig").read_bytes() == before
+
+
+def openssl():
+    """OpenSSL 3.5 or newer, the first that knows ML-DSA."""
+    for path in (shutil.which("openssl"), r"C:\Program Files\Git\usr\bin\openssl.exe"):
+        if path and os.path.isfile(path):
+            words = subprocess.run([path, "version"], capture_output=True, text=True).stdout.split()
+            if words[:1] == ["OpenSSL"] and tuple(int(n) for n in words[1].split(".")[:2]) >= (3, 5):
+                return path
+    return None
+
+
+@pytest.mark.skipif(not openssl(), reason="needs OpenSSL 3.5")
+def test_the_published_command_works(signed, tmp_path):
+    with open(os.path.join(ROOT, "docs", "VERIFYING.md"), encoding="utf-8") as f:
+        command = next(line for line in f if line.startswith("openssl pkeyutl"))
+    shutil.copy(tmp_path / "site" / "monolog-release-key.pem", signed)
+
+    def run():
+        return subprocess.run([openssl(), *shlex.split(command)[1:]], cwd=signed, capture_output=True, text=True)
+    good = run()
+    assert good.returncode == 0 and "Signature Verified Successfully" in good.stdout + good.stderr
+    with open(signed / "SHA256SUMS.txt", "ab") as f:
+        f.write(b"0" * 64 + b"  another.exe\n")
+    bad = run()
+    assert bad.returncode != 0 and "Successfully" not in bad.stdout + bad.stderr
+
+
+def test_the_published_key_is_the_one_in_the_app():
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
+    with open(os.path.join(ROOT, "docs", "monolog-release-key.pem"), "rb") as f:
+        pem = f.read()
+    key = load_pem_public_key(pem)
+    assert key.public_bytes(Encoding.Raw, PublicFormat.Raw) == updates.public_key()
+    with open(os.path.join(ROOT, "docs", "VERIFYING.md"), encoding="utf-8") as f:
+        assert hashlib.sha256(pem).hexdigest() in f.read()
 
 
 def test_the_key_file_is_encrypted_and_never_replaced(tool, tmp_path, monkeypatch):

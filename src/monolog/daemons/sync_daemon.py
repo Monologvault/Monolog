@@ -36,9 +36,9 @@ from monolog.network import NetworkWorker
 from monolog.network.discovery import sync_problem
 from monolog.system import LocalOpcodes
 
-# Tasks that the network worker itself queues while a session is running.
-# They are not changes made on this device, so they do not trigger a sync:
-# otherwise the daemon would dial a peer back in the middle of its session.
+# Parts of a sync session, not changes made on this device, so they do not
+# trigger a sync: otherwise the daemon would dial a peer back in the middle of
+# its session. (Since 0.1.7 the NET_* tasks do both themselves.)
 _SESSION_OPCODES = {LocalOpcodes.LOCAL_FORK, LocalOpcodes.LOCAL_MARK_SYNC}
 # Changes nothing a peer would want to know about.
 _PRIVATE_OPCODES = {LocalOpcodes.LOCAL_STAMP}
@@ -257,7 +257,7 @@ class AutoSyncDaemon:
                 continue
 
             with self._state:
-                changed = self._fingerprints.get(peer) != current
+                changed = self._fingerprints.get(peer) != current or peer in self.worker.unfinished
             if not changed and appeared_at is None:
                 continue
             last_seen = self.worker.peers.get_last_seen(peer, self.worker.vault_id) or 0

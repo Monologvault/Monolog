@@ -6,7 +6,7 @@
 > MonoLog is alpha software. Known weaknesses are listed openly below, and some of them are serious.
 > Use it to try the idea, not to protect anything you cannot afford to lose or to have exposed.
 >
-> This file describes **MonoLog Vault 0.1.6 (Alpha)**. The known issues of every release,
+> This file describes **MonoLog Vault 0.1.7 (Alpha)**. The known issues of every release,
 > including older ones, are on [monologvault.org/security](https://monologvault.org/security/).
 
 ## Reporting a vulnerability
@@ -49,8 +49,8 @@ change between releases.
 
 | Version | Supported |
 |---|---|
-| 0.1.6 (Alpha), the latest release | Yes |
-| 0.1.5 (Alpha) and anything older | No: please update |
+| 0.1.7 (Alpha), the latest release | Yes |
+| 0.1.6 (Alpha) and anything older | No: please update |
 
 ## Scope
 
@@ -73,13 +73,16 @@ change between releases.
 
 ## Known issues
 
-These are open in 0.1.6 (Alpha). Issues that were fixed are no longer listed here:
+These are open in 0.1.7 (Alpha), which fixes none of them. Issues that were fixed are no longer listed here:
 - **In 0.1.6:** **M12** (trust was not saved after cloning onto a fresh device) and **M13** (deleting a file
   again within a second of restoring it failed half-way).
 - **In 0.1.4:** **L6** (locking could drop queued vault tasks, and auto-sync could start twice) and **L11**
   (turning Pairing Mode off did not stop the device announcing it).
 
-They stay listed for the older versions on [monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
+**L4** was withdrawn on 28 December 2026. It said that the 4-digit PIN adds almost no strength, which was wrong:
+someone guessing has to try every PIN with every password, which means 10,000 times more guesses.
+
+The fixed ones stay listed for the older versions on [monologvault.org/security](https://monologvault.org/security/). Every item is described in detail, with file
 and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In the **Seen** column:
 - **Observed** means it happened in our tests.
 - **Possible** means it is present in the code but has not been exercised.
@@ -129,7 +132,6 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 | L1 | **The PIN prompt can fall back to the terminal.** If the app's PIN prompt fails, the backend asks for the PIN in the terminal instead. A windowed app has no terminal, so this can hang a background thread. The desktop app prevents it. |
 | L2 | **The device-limit check counts devices per vault,** but other checks look at the devices of all vaults. |
 | L3 | **Compromised devices are not flagged in device lists.** The CLI's device lists cannot show which devices are marked compromised. |
-| L4 | **The 4-digit PIN adds almost no strength.** Real protection comes from the master password. |
 | L5 | **Secrets in memory are wiped only on a best-effort basis.** MonoLog zeroes the copies it owns, but not every copy is reachable. See [Python memory limitations](#python-memory-limitations). |
 | L7 | **The lock file is emptied before the lock is taken.** |
 | L8 | **Library versions are not checked.** The versions of liboqs on the two paired devices are not compared. |
@@ -140,11 +142,11 @@ and function names, in [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md). In 
 
 | # | Issue |
 |---|---|
-| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.6). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. |
+| D1 | **The installer and the app are not code-signed yet** (0.1.0 to 0.1.7). Windows SmartScreen and browsers warn about them. Signing is built into the packaging ([docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)) and will be used once the SignPath Foundation certificate is in place. Until then, download only from monologvault.org or this repository's Releases page, and compare the SHA-256 checksum published with each release. Since 0.1.7 the checksums are signed ([docs/VERIFYING.md](docs/VERIFYING.md)). |
 | D2 | **Updates are not installed automatically.** Since 0.1.6 the desktop app can tell you about a new release if you agree. Each release bundles fixed versions of Python, Qt, OpenSSL (inside `cryptography`) and liboqs. Their security fixes still reach you only when you install a new release. |
 | D3 | **The bundled liboqs is built locally, not in a public build pipeline.** Every release so far ships an `oqs.dll` built from the official liboqs 0.15.0 source (tag 0.15.0, commit 97f6b86b). The copy of the source on the build machine was at 0.14.0 for a while, which made the DLL's origin look unclear; it was checked and corrected for 0.1.3. Until releases are built in CI against a pinned liboqs, you have to trust the build machine. |
 | D4 | **A PyPI package confusingly also named `oqs` exists.** It is an unrelated package, and installing it overwrites files of liboqs-python, the real dependency. When running from source, install `requirements.txt` exactly, and never run `pip install oqs`. |
-| D5 | **One release key signs every update.** Whoever gets that key and its passphrase, and can change the website, could offer a malicious update. Installed copies cannot revoke it. |
+| D5 | **One release key signs every update** and, since 0.1.7, the checksums. Whoever gets that key and its passphrase, and can change the website, could offer a malicious update. Installed copies cannot revoke it. |
 
 ### Already in git history
 

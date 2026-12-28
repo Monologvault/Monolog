@@ -33,7 +33,7 @@ import traceback
 from monolog.orchestrator import VaultManager
 from monolog.daemons import TaSkewer, errors_of
 from monolog.network.network_worker import NetworkWorker
-from monolog.network.discovery import sync_problem
+from monolog.network.discovery import sync_problem, version_notice
 from monolog.daemons import AutoSyncDaemon
 from monolog.system import LocalOpcodes, TransferProgress
 from monolog.crypto_core import hashing
@@ -320,15 +320,26 @@ def pick_directory(manager, action="SAVE FILE IN THIS FOLDER"):
 # Ghost File Launch & Edit Helper
 # ==========================================
 def open_and_track_ghost_file(manager, uuid: bytes, v_ts: int):
-    """Decrypts the file into a private temp folder, launches it, and pushes LOCAL_EDIT on close."""
+    """Decrypts the file into a private temp folder, launches it, and pushes LOCAL_EDIT on close.
+    Returns the vault path the edits were saved under, or None."""
     edit = manager.checkout_file(uuid, v_ts)
+    prompt = "\n[!] Save your edits in the editor, close it, and press Enter here..."
     try:
         print(f"\n[*] Launching {edit['ghost_filepath']}")
         edit["ghost_io"].launch_file(edit["ghost_filepath"])
-        input("\n[!] Save your edits in the editor, close it, and press Enter here...")
-        return manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result()   # True if a new version was saved
-    finally:
-        edit["ghost_io"].wipe_session()  # whatever happened, no decrypted copy stays behind
+        while True:
+            answer = input(prompt).strip().lower()
+            try:
+                if answer == "discard":
+                    manager.close_checkout(edit)
+                    return None
+                return manager.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result()
+            except Exception as e:               # the copy is still there, so nothing is lost
+                print(f"\n[!] {e}\n    The decrypted copy: {edit['ghost_filepath']}")
+                prompt = "Press Enter to try again, or type 'discard' to close the file without saving: "
+    except BaseException:                        # no program opens it, or Ctrl+C: leave no decrypted copy
+        manager.close_checkout(edit)
+        raise
 
 
 def fits_path_limit(path: str) -> bool:
@@ -578,6 +589,8 @@ def scan_and_connect_peer(worker: NetworkWorker, is_pair_mode: bool = False):
         print(f"  {len(peer_list)}. {display_name} ({data['ip']}:{data['port']}) [{short_hash}...] -> {status_tag}")
         if sync_problem(data):
             print(f"       ⛔ {sync_problem(data)}")
+        elif version_notice(data):
+            print(f"       ⚠️ {version_notice(data)}")
 
     if not peer_list:
         input("\n[-] No eligible peers found. Press Enter.")
@@ -734,7 +747,7 @@ def vault_menu(vault_path, manager):
     print("2. Open / Edit a File (Ghost Mode)")
     print("3. Delete Files / Folders")
     print("4. Rename a File / Folder")
-    print("5. Restore a Deleted / Archived Version")
+    print("5. Restore a Deleted File")
     print("6. View Network Sync Ledger")
     print("7. Run Defragmentation (Vacuum)")
     print("8. Rotate Master Encryption Key (Sever & Isolate)")
@@ -941,7 +954,7 @@ def run_cli():
                     uuid, v_ts = selection
                     try:
                         saved = open_and_track_ghost_file(manager, uuid, v_ts)
-                        input(f"\n[+] File closed. {'Edits saved' if saved else 'Nothing was changed'}. Press Enter.")
+                        input(f"\n[+] File closed. {f'Edits saved as {saved}' if saved else 'Nothing was saved'}. Press Enter.")
                     except Exception as e:
                         input(f"\n[!] Error: {e}\n{traceback.format_exc()}\nPress Enter.")
 
@@ -988,22 +1001,20 @@ def run_cli():
                         except Exception as e:
                             input(f"\n[!] Error: {e}. Press Enter.")
 
-            # 5. RESTORE ARCHIVED / DELETED VERSION
+            # 5. RESTORE A DELETED FILE
             elif choice == '5':
                 selection = explore_vault(manager, include_deleted=True)
                 if selection:
                     uuid, archived_v_ts = selection
                     try:
-                        active_dict = dict(manager.vaultdb.get_active_files())
-                        active_v_ts = active_dict.get(uuid, 0)
-
                         manager.skewer.push(
                             LocalOpcodes.LOCAL_RESTORE,
                             uuid=uuid,
-                            active_v_ts=active_v_ts,
                             archived_v_ts=archived_v_ts
                         ).result()
-                        input("\n[+] Version restored successfully! Press Enter.")
+                        input("\n[+] File restored. Press Enter.")
+                    except FileExistsError as e:
+                        input(f"\n[!] {e}. Press Enter.")
                     except Exception as e:
                         input(f"\n[!] Error: {e}\n{traceback.format_exc()}\nPress Enter.")
 
@@ -1047,6 +1058,7 @@ def run_cli():
                     worker = manager.worker
                     old_vault_id = worker.vault_id
                     paired_peers = worker.peers.get_vault_peers(old_vault_id)
+                    to_flag = []
 
                     if not paired_peers:
                         print("\n[*] No paired devices found for this vault.")
@@ -1072,9 +1084,7 @@ def run_cli():
                         nuke_choice = input("\nEnter choice (all/none/1,2...): ").strip().lower()
 
                         if nuke_choice == 'all':
-                            for p in paired_peers:
-                                worker.peers.mark_device_compromised(p['ml_dsa_hash'])
-                            print("[☠️] All previous peers flagged for NUCLEAR_WIPE.")
+                            to_flag = paired_peers
 
                         elif nuke_choice != 'none' and nuke_choice:
                             indices = [i.strip() for i in nuke_choice.split(',')]
@@ -1082,17 +1092,23 @@ def run_cli():
                                 if i_str.isdigit():
                                     idx = int(i_str) - 1
                                     if 0 <= idx < len(paired_peers):
-                                        t_hash = paired_peers[idx]['ml_dsa_hash']
-                                        worker.peers.mark_device_compromised(t_hash)
-                                        print(f"[☠️] {paired_peers[idx].get('device_name', 'Device')} flagged for NUCLEAR_WIPE.")
+                                        to_flag.append(paired_peers[idx])
 
                     error = manager.skewer.push(LocalOpcodes.ROTATE_DEK, master_pass=mp, weak_pass=wp).exception()
 
                     # The backend locks the vault whether or not the rotation worked.
                     if error:
                         print(f"\n[!] The key was NOT rotated: {error}")
+                        if to_flag:
+                            print("[*] No device was flagged.")
                         print("[*] The vault was locked. Open it again with the same password.")
                     else:
+                        # Only now: a wrong password must not get a device's copy wiped.
+                        for p in to_flag:
+                            if worker.peers.mark_device_compromised(p['ml_dsa_hash']):
+                                print(f"[☠️] {p.get('device_name') or 'Device'} flagged for NUCLEAR_WIPE.")
+                            else:
+                                print(f"[!] {p.get('device_name') or 'Device'} could NOT be flagged.")
                         print("\n[+] Master Key Rotated & Ledger Wiped!")
                         print("[*] Vault is now LOCKED for security. You must re-authenticate.")
                     input("Press Enter to return to the Main Menu...")

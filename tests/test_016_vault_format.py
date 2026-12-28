@@ -319,13 +319,14 @@ def test_a_checked_out_file_is_saved_and_shredded(path):
     assert open(edit["ghost_filepath"], "rb").read() == b"hello " * 1000
     with open(edit["ghost_filepath"], "ab") as f:
         f.write(b"more")
-    assert m.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result() is True
+    assert m.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result() == m.vaultdb.get_meta(
+        uuid, dict(m.vaultdb.get_active_files())[uuid])["virtual_path"]
     assert not os.path.exists(edit["ghost_filepath"])
     out = bytearray()
     m.decrypt_file(uuid, dict(m.vaultdb.get_active_files())[uuid], out.extend)
     assert bytes(out).endswith(b"hello more")
     edit = m.checkout_file(uuid, dict(m.vaultdb.get_active_files())[uuid])
-    assert m.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result() is False       # nothing changed
+    assert m.skewer.push(LocalOpcodes.LOCAL_EDIT, **edit).result() is None        # nothing changed
     m.skewer.stop()
     m.lock_vault()
 

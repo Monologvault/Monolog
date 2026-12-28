@@ -10,6 +10,58 @@ version written without "(Alpha)" will mean a stable release.
 
 ## [Unreleased]
 
+## [0.1.7] (Alpha) — 2026-12-28
+
+Release notes: [docs/release-notes/0.1.7-alpha.md](docs/release-notes/0.1.7-alpha.md).
+
+### Added
+
+- The checksums of each release are signed with the release key (`SHA256SUMS.txt.sig`), so a download made by
+  hand can be checked too, the portable zip included. [docs/VERIFYING.md](docs/VERIFYING.md) shows how, with
+  OpenSSL. The public key is in [docs/monolog-release-key.pem](docs/monolog-release-key.pem).
+- A message when a trusted device runs an older MonoLog that still syncs with this one, with **Don't show this
+  again**. The Mesh tab and the CLI show it too. 0.1.5 and older do not send their version, so they are shown
+  as "0.1.5 or older".
+- Two devices tell each other their real version while pairing, and pairing stops before the PIN when their
+  sync protocols differ.
+- **Save automatically when I close the file**, in the box of an open file (Windows). MonoLog then notices when
+  the other program has closed the file, saves it and shreds the decrypted copy. If it cannot tell, it asks. Off
+  until it is ticked.
+
+### Fixed
+
+- Cloning a vault failed after the right PIN when the other device needed more than 10 seconds to prepare it
+  (a large vault, or a slow disk). The cloning device now waits up to 10 minutes.
+- Cloning back a vault that was deleted here stopped at "removed this one from its trusted list". It now goes on
+  to the pairing by itself.
+- A save that failed (a full disk, or a file that could not be read) lost the old version in the vault and shredded
+  the edited copy. The old version now stays until the new one is completely written, and the edited copy stays
+  until it is saved, so the save can be tried again.
+- An edit was lost when a sync renamed, changed or deleted the same file while it was open. It is now saved under
+  the new name, as a "(Conflicted Copy)", or brings the file back.
+- Saving or closing a file that another program still had open left its decrypted copy behind. MonoLog now asks
+  to close it there first.
+- A rename or delete from another device that could not be applied (a full disk) was marked as synced all the
+  same, so the two devices stayed different for good. It now stays unsynced and is tried again.
+- A file that was changed on both devices while a sync was running could end up different on the two devices, or
+  lose one of the two edits. The later change now wins, and two different contents are both kept.
+- An edit was lost if there was no room for its "(Conflicted Copy)", and each interrupted sync left one more
+  copy. The copy is now made together with the change that needs it.
+- A file that another device renamed and renamed back, or that both devices gave the same name, got a " (1)".
+- Restoring a file that a sync had brought back in the meantime replaced its newer contents with the deleted ones.
+  Only a deleted file can be restored now, and a restore that fails changes nothing.
+- In the CLI, rotating the key with a wrong password still marked the chosen devices for wiping. They are now
+  marked only after the key was rotated.
+
+### Changed
+
+- Clearer texts: messages name the log file instead of "the console", the Mesh tab no longer says that Auto-Sync
+  runs every 15 seconds, and deleting a vault no longer counts the files on disk.
+- While a file is open for editing, the vault refuses every other change (add, rename, move, delete, restore,
+  defragment, password and key changes) until the file is saved or closed. Syncing goes on.
+- If an open file cannot be saved when the vault is locked, MonoLog asks before its edits are lost.
+- The vault no longer locks itself while a file is open for editing. The 10 minutes start when it is closed.
+
 ## [0.1.6] (Alpha) — 2026-12-25
 
 Release notes: [docs/release-notes/0.1.6-alpha.md](docs/release-notes/0.1.6-alpha.md).
@@ -288,7 +340,8 @@ The Windows build was replaced on 2026-12-17. The new build moves sync ledgers t
 installed" dialog to Setup, makes uninstall remove everything except vaults and their ledgers, and
 falls back to the default folder when the previous install drive is gone.
 
-[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/Monologvault/monolog/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/Monologvault/monolog/releases/tag/v0.1.7
 [0.1.6]: https://github.com/Monologvault/monolog/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Monologvault/monolog/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Monologvault/monolog/releases/tag/v0.1.4

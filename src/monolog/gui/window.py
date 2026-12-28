@@ -805,7 +805,9 @@ class MeshRibbon(Ribbon):
         super().__init__(parent)
         self._start()
         self.auto_sync = RibbonButton("Auto-Sync\nRunning", "autosync.svg", width=86, height=70, toggle=True)
-        self._group("autosync", "Every 15 seconds", [("auto_sync", self.auto_sync)], pad=11, top=4)
+        self.auto_sync.setToolTip("Syncs with your trusted devices about a second after a change, and when one of "
+                                  "them appears on the network")
+        self._group("autosync", "After each change", [("auto_sync", self.auto_sync)], pad=11, top=4)
         self.beacon = RibbonButton("Pairing\nMode: Off", "beacon.svg", width=86, height=70, toggle=True)
         self.beacon.setToolTip("Pairing Mode (as in the CLI): lets a device pair with or clone this vault for 10 minutes")
         self._group("visibility", "Visibility", [("beacon", self.beacon)], pad=11, top=4)
